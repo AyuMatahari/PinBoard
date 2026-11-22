@@ -139,6 +139,11 @@ object Downloader {
         try {
             val videoUrl = pin.videoUrl ?: pin.imageUrl
             if (videoUrl.isBlank()) return false
+            // YouTube videos cannot be downloaded directly (requires proprietary streaming)
+            if (ImageMimeUtils.isYouTubeUrl(videoUrl)) {
+                android.util.Log.w("Downloader", "YouTube videos cannot be downloaded directly")
+                return false
+            }
             val mime = pin.videoMimeType.ifBlank {
                 ImageMimeUtils.videoMimeFromUrl(videoUrl) ?: "video/mp4"
             }

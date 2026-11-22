@@ -13,6 +13,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -149,8 +150,12 @@ fun FullscreenGalleryViewer(
     var pinForImageHoldDialog by remember { mutableStateOf<PinItem?>(null) }
 
     BackHandler {
-        com.example.util.VideoPlayerManager.release()
-        onClose()
+        if (playingVideoPinId != null) {
+            com.example.util.VideoPlayerManager.release()
+            playingVideoPinId = null
+        } else {
+            onClose()
+        }
     }
 
     val currentActualIndex = if (isRotary) (pagerState.currentPage % pins.size) else pagerState.currentPage
@@ -228,7 +233,14 @@ fun FullscreenGalleryViewer(
                                 showControls = !showControls
                             },
                             onDoubleTap = { tapOffset ->
-                                if (scale > 1.05f) {
+                                if (pin.isVideo) {
+                                    // Double-tap plays the video instead of zooming
+                                    playingVideoPinId = pin.id
+                                    val videoUrlForCheck = pin.videoUrl ?: pin.imageUrl
+                                    if (!com.example.util.ImageMimeUtils.isYouTubeUrl(videoUrlForCheck)) {
+                                        com.example.util.VideoPlayerManager.play(context, pin)
+                                    }
+                                } else if (scale > 1.05f) {
                                     scale = 1f
                                     offsetX = 0f
                                     offsetY = 0f
@@ -332,34 +344,32 @@ fun FullscreenGalleryViewer(
                     }
                 }
 
-                // Centered play button — no autoplay
+                // Small play button — top-left, same size as masonry
                 if (pin.isVideo) {
                     androidx.compose.foundation.layout.Box(
                         modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(96.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = Color.Black.copy(alpha = 0.6f),
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .clickable {
-                                    playingVideoPinId = pin.id
+                            .align(Alignment.TopStart)
+                            .padding(6.dp)
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .border(1.5.dp, Color.White, CircleShape)
+                            .clickable {
+                                playingVideoPinId = pin.id
+                                val videoUrlForCheck = pin.videoUrl ?: pin.imageUrl
+                                if (!com.example.util.ImageMimeUtils.isYouTubeUrl(videoUrlForCheck)) {
                                     com.example.util.VideoPlayerManager.play(context, pin)
                                 }
-                                .testTag("fullscreen_play_video_${pin.id}")
-                        ) {
-                            androidx.compose.foundation.layout.Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Default.PlayArrow,
-                                    contentDescription = "Play video",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(56.dp)
-                                )
                             }
-                        }
+                            .testTag("fullscreen_play_video_${pin.id}"),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = "Play video",
+                            tint = Color.White,
+                            modifier = Modifier.size(15.dp)
+                        )
                     }
                 }
             }
@@ -821,7 +831,20 @@ fun FullscreenGalleryViewer(
                     .background(Color.Black)
                     .testTag("video_player_overlay")
             ) {
-                FullscreenVideoPlayer(modifier = Modifier.fillMaxSize())
+                val isYouTubeVideo = com.example.util.ImageMimeUtils.isYouTubeUrl(
+                    playingPin.videoUrl ?: playingPin.imageUrl
+                )
+                if (isYouTubeVideo) {
+                    val ytId = com.example.util.ImageMimeUtils.extractYouTubeVideoId(
+                        playingPin.videoUrl ?: playingPin.imageUrl
+                    ) ?: ""
+                    YouTubePlayerView(
+                        videoId = ytId,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    FullscreenVideoPlayer(modifier = Modifier.fillMaxSize())
+                }
 
                 IconButton(
                     onClick = {

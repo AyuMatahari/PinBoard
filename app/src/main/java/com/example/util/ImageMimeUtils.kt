@@ -163,4 +163,25 @@ object ImageMimeUtils {
             else -> null
         }
     }
+
+    // ---------- YouTube detection ----------
+
+    fun isYouTubeUrl(url: String): Boolean = extractYouTubeVideoId(url) != null
+
+    fun extractYouTubeVideoId(url: String): String? {
+        if (url.isBlank()) return null
+        val u = url.trim()
+        // youtu.be/VIDEO_ID
+        Regex("""youtu\\.be/([A-Za-z0-9_-]{11})""").find(u)?.groupValues?.getOrNull(1)?.let { return it }
+        // youtube.com/watch?...v=VIDEO_ID
+        Regex("""youtube\\.com/watch\\?(?:[^&]*&)*v=([A-Za-z0-9_-]{11})""").find(u)?.groupValues?.getOrNull(1)?.let { return it }
+        // youtube.com/shorts/VIDEO_ID
+        Regex("""youtube\\.com/shorts/([A-Za-z0-9_-]{11})""").find(u)?.groupValues?.getOrNull(1)?.let { return it }
+        // youtube.com/embed/VIDEO_ID
+        Regex("""youtube\\.com/embed/([A-Za-z0-9_-]{11})""").find(u)?.groupValues?.getOrNull(1)?.let { return it }
+        // youtube.com/v/VIDEO_ID (legacy)
+        Regex("""youtube\\.com/v/([A-Za-z0-9_-]{11})""").find(u)?.groupValues?.getOrNull(1)?.let { return it }
+        return null
+    }
+
 }
