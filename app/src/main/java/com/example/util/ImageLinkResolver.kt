@@ -32,6 +32,7 @@ data class ImageCandidate(
 object ImageLinkResolver {
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
+        .addInterceptor(com.example.util.TwitterImageUrlInterceptor)
         .addInterceptor(com.example.util.NoRefererInterceptor.instance)
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)

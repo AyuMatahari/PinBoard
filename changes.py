@@ -1,13 +1,9 @@
 #!/usr/bin/env python3
 """
-PinBoard Gallery — Fix Twitter image loading + refresh (v2).
+PinBoard Gallery — Fix Twitter/X image 404s caused by format/extension mismatch.
 
-Fixes the compilation errors from v1:
-  - removes the wrongly-inserted `private val noRefererInterceptor`
-    and the orphaned `data` modifier before `class Downloader`
-  - moves the interceptor to a shared public object
-  - adds evictAllForCurrentBoard() to ImageCacheManager
-  - re-patches every OkHttpClient.Builder() to reference the shared object
+Creates TwitterImageUrlInterceptor.kt and adds it to every OkHttpClient.Builder()
+used by the app. Runs the GitHub build pipeline and moves the APK.
 """
 import os, re, sys, json, time, shutil, datetime, subprocess, urllib.request
 from pathlib import Path
@@ -78,21 +74,116 @@ def tool_available(name):
 
 
 # ============================================================
-# STEP 1 — Clean up the wrong injection from v1
+# 1. Create the URL-normalizing interceptor
 # ============================================================
 
-# Exact text the v1 script inserted
-V1_INTERCEPTOR = (
-    "private val noRefererInterceptor = okhttp3.Interceptor { chain ->\n"
-    "    val req = chain.request()\n"
-    "    val host = req.url.host.lowercase()\n"
-    "    if (host.endsWith(\"twimg.com\") || host.endsWith(\"twitter.com\") || host.endsWith(\"x.com\")) {\n"
-    "        chain.proceed(req.newBuilder().removeHeader(\"Referer\").build())\n"
-    "    } else {\n"
-    "        chain.proceed(req)\n"
-    "    }\n"
-    "}\n"
-)
+INTERCEPTOR_KT = r'''package com.example.util
+
+import okhttp3.HttpUrl
+import okhttp3.Interceptor
+import okhttp3.Response
+
+/**
+ * Normalizes pbs.twimg.com media URLs so the CDN's format= query parameter
+ * matches the real media extension.
+ *
+ * pbs.twimg.com returns 404 when the path extension and format= disagree
+ * (e.g. /media/<id>.png?format=jpg). Newer X uploads are often PNG or WebP,
+ * so hardcoding format=jpg breaks them while older JPEGs keep working.
+ *
+ * The path extension, when present, wins over any format= query parameter.
+ * If there is no extension information at all, the interceptor retries with
+ * jpg, then png, then webp, and returns the first response that is not a 404.
+ */
+object TwitterImageUrlInterceptor : Interceptor {
+
+    private val mediaPathRegex =
+        Regex("""^/media/([A-Za-z0-9_-]+)(?:\.([A-Za-z0-9]+))?$""")
+    private val legacySuffixRegex = Regex(""":[A-Za-z0-9]+$""")
+
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val request = chain.request()
+        val url = request.url
+
+        if (!url.host.endsWith("twimg.com")) return chain.proceed(request)
+        if (!url.encodedPath.startsWith("/media/")) return chain.proceed(request)
+
+        // Drop legacy ":large" / ":orig" suffix before matching the path.
+        val cleanedPath = url.encodedPath.replace(legacySuffixRegex, "")
+        val match = mediaPathRegex.matchEntire(cleanedPath)
+            ?: return chain.proceed(request)
+
+        val mediaId = match.groupValues[1]
+        val pathExt = match.groupValues
+            .getOrNull(2)
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { if (it == "jpeg") "jpg" else it }
+
+        val queryFormat = url.queryParameter("format")
+            ?.lowercase()
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { if (it == "jpeg") "jpg" else it }
+
+        val requestedName =
+            url.queryParameter("name")?.takeIf { it.isNotEmpty() } ?: "large"
+
+        // The path extension is the real stored format. If it exists, it wins.
+        val primaryFormat = pathExt ?: queryFormat ?: "jpg"
+
+        val candidates = mutableListOf<String>()
+        candidates.add(primaryFormat)
+        if (pathExt == null) {
+            // No extension in the path: the format= may be wrong, so allow
+            // the other formats X commonly stores.
+            candidates.add("jpg")
+            candidates.add("png")
+            candidates.add("webp")
+        }
+        val uniqueCandidates = candidates.distinct()
+
+        var lastResponse: Response? = null
+
+        for (fmt in uniqueCandidates) {
+            val newUrl: HttpUrl = url.newBuilder()
+                .encodedPath("/media/$mediaId")
+                .query(null)
+                .addQueryParameter("format", fmt)
+                .addQueryParameter("name", requestedName)
+                .build()
+
+            val newRequest = request.newBuilder().url(newUrl).build()
+            val response = chain.proceed(newRequest)
+
+            if (response.isSuccessful || response.code != 404) {
+                lastResponse?.close()
+                return response
+            }
+
+            lastResponse?.close()
+            lastResponse = response
+        }
+
+        // All candidates returned 404: return the last response (still open).
+        return lastResponse ?: chain.proceed(request)
+    }
+}
+'''
+
+def create_twitter_interceptor():
+    log("\n=== Create TwitterImageUrlInterceptor.kt ===")
+    f = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterImageUrlInterceptor.kt"
+    if f.exists() and "object TwitterImageUrlInterceptor" in f.read_text(encoding="utf-8"):
+        log("  ✓ already exists")
+        return
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(INTERCEPTOR_KT, encoding="utf-8")
+    log("  ✓ created")
+
+
+# ============================================================
+# 2. Clean up the old private noRefererInterceptor if still present
+# ============================================================
 
 V1_INTERCEPTOR_RE = re.compile(
     r"private val noRefererInterceptor = okhttp3\.Interceptor \{ chain ->\n"
@@ -107,193 +198,102 @@ V1_INTERCEPTOR_RE = re.compile(
 )
 
 def cleanup_v1_interceptor():
-    log("\n=== STEP 1: Clean up v1 interceptor injection ===")
-    cleaned = []
-
+    log("\n=== Clean up old private interceptor (if any) ===")
     for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
         text = p.read_text(encoding="utf-8", errors="ignore")
         orig = text
-        notes = []
 
-        # Remove the exact declaration (with its trailing newlines)
-        if V1_INTERCEPTOR in text or "noRefererInterceptor" in text:
-            new_text = V1_INTERCEPTOR_RE.sub("", text)
-            if new_text != text:
-                notes.append("declaration removed")
-                text = new_text
+        new_text = V1_INTERCEPTOR_RE.sub("", text)
+        new_text = re.sub(r"\s*\.addInterceptor\(noRefererInterceptor\)\s*(?=\n)", "", new_text)
+        new_text = re.sub(r"\bdata\s*\n+\s*(class\s+\w)", r"data \1", new_text)
 
-            # Remove any .addInterceptor(noRefererInterceptor) references
-            new_text = re.sub(
-                r"\s*\.addInterceptor\(noRefererInterceptor\)\s*(?=\n)",
-                "",
-                text,
-            )
-            if new_text != text:
-                notes.append("call removed")
-                text = new_text
-
-        # Fix orphaned `data` before `class` (the Downloader.kt breakage)
-        # Cases:
-        #   "data \nclass Foo" → "data class Foo"
-        #   "data \n\nclass Foo" → "data class Foo"
-        #   "data class Foo" → "data class Foo" (no-op)
-        new_text = re.sub(r"\bdata\s*\n+\s*(class\s+\w)", r"data \1", text)
-        if new_text != text:
-            notes.append("data class repaired")
-            text = new_text
-
-        if text != orig:
-            p.write_text(text, encoding="utf-8")
-            cleaned.append(p.name)
-            log(f"  ✓ {p.name}: {', '.join(notes)}")
-
-    if not cleaned:
-        log("  · nothing to clean (already clean)")
-    return cleaned
+        if new_text != orig:
+            p.write_text(new_text, encoding="utf-8")
+            log(f"  ✓ {p.name}: cleaned")
 
 
 # ============================================================
-# STEP 2 — Create the shared NoRefererInterceptor.kt
-# ============================================================
-
-SHARED_INTERCEPTOR = '''package com.example.util
-
-import okhttp3.Interceptor
-
-/**
- * Strips the Referer header for Twitter/X image hosts.
- *
- * pbs.twimg.com returns 403 when a cross-origin Referer is present and 200
- * when it is absent — this is the documented reason images stop loading in
- * third-party clients. Using a shared object avoids declaring the same
- * private interceptor in multiple files (which caused a visibility error).
- */
-object NoRefererInterceptor {
-
-    val instance: Interceptor = Interceptor { chain ->
-        val request = chain.request()
-        val host = request.url.host.lowercase()
-        if (host.endsWith("twimg.com")
-            || host.endsWith("twitter.com")
-            || host.endsWith("x.com")
-        ) {
-            chain.proceed(request.newBuilder().removeHeader("Referer").build())
-        } else {
-            chain.proceed(request)
-        }
-    }
-}
-'''
-
-def create_shared_interceptor():
-    log("\n=== STEP 2: Create shared NoRefererInterceptor.kt ===")
-    f = PROJECT_ROOT / "app/src/main/java/com/example/util/NoRefererInterceptor.kt"
-    if f.exists() and "object NoRefererInterceptor" in f.read_text(encoding="utf-8"):
-        log("  ✓ already exists")
-        return
-    f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(SHARED_INTERCEPTOR, encoding="utf-8")
-    log("  ✓ created")
-
-
-# ============================================================
-# STEP 3 — Patch OkHttpClient.Builder() to add the interceptor
+# 3. Patch every OkHttpClient.Builder()
 # ============================================================
 
 def patch_okhttp_builders():
-    log("\n=== STEP 3: Add shared interceptor to OkHttpClient.Builder() ===")
+    log("\n=== Add TwitterImageUrlInterceptor to OkHttpClient.Builder() ===")
+    patched = 0
 
-    # Only these files are known to build an OkHttpClient
-    targets = [
-        PROJECT_ROOT / "app/src/main/java/com/example/util/Downloader.kt",
-        PROJECT_ROOT / "app/src/main/java/com/example/util/ImageLinkResolver.kt",
-        PROJECT_ROOT / "app/src/main/java/com/example/data/PinterestRepository.kt",
-    ]
-    # Also search globally to catch any others
     for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        if p not in targets:
-            targets.append(p)
-
-    # Also add interceptor to Coil's ImageLoader if present in ImageCacheManager
-    for f in targets:
-        if not f.exists():
-            continue
-        text = f.read_text(encoding="utf-8", errors="ignore")
+        text = p.read_text(encoding="utf-8", errors="ignore")
         if "OkHttpClient.Builder()" not in text:
             continue
-        if "NoRefererInterceptor.instance" in text:
-            log(f"  ✓ {f.name}: already has NoRefererInterceptor.instance")
+        if "TwitterImageUrlInterceptor" in text:
+            log(f"  ✓ {p.name}: already patched")
             continue
 
-        # Insert `.addInterceptor(com.example.util.NoRefererInterceptor.instance)`
-        # immediately after OkHttpClient.Builder() — inside the chain.
-        # Handle both single-line and multi-line builders.
-        patched = re.sub(
-            r"(OkHttpClient\.Builder\(\)\s*\n)",
-            r"\1        .addInterceptor(com.example.util.NoRefererInterceptor.instance)\n",
-            text,
-            count=1,
-        )
-
-        # Also handle the case where builder is chained on the same line:
-        # OkHttpClient.Builder().connectTimeout(...)
-        if patched == text:
-            patched = re.sub(
-                r"(OkHttpClient\.Builder\(\))(\s*\.)",
-                r"\1\n        .addInterceptor(com.example.util.NoRefererInterceptor.instance)\2",
+        if "NoRefererInterceptor.instance" in text:
+            # Insert URL normalizer BEFORE the Referer interceptor.
+            text = text.replace(
+                ".addInterceptor(com.example.util.NoRefererInterceptor.instance)",
+                ".addInterceptor(com.example.util.TwitterImageUrlInterceptor)\n"
+                "        .addInterceptor(com.example.util.NoRefererInterceptor.instance)",
+                1,
+            )
+        else:
+            # Add both interceptors after the builder.
+            text = re.sub(
+                r"(OkHttpClient\.Builder\(\)\s*\n)",
+                r"\1"
+                r"        .addInterceptor(com.example.util.TwitterImageUrlInterceptor)\n"
+                r"        .addInterceptor(com.example.util.NoRefererInterceptor.instance)\n",
                 text,
                 count=1,
             )
+            if "TwitterImageUrlInterceptor" not in text:
+                text = re.sub(
+                    r"(OkHttpClient\.Builder\(\))(\s*\.)",
+                    r"\1\n        .addInterceptor(com.example.util.TwitterImageUrlInterceptor)"
+                    r"\n        .addInterceptor(com.example.util.NoRefererInterceptor.instance)\2",
+                    text,
+                    count=1,
+                )
 
-        if patched != text:
-            f.write_text(patched, encoding="utf-8")
-            log(f"  ✓ {f.name}: interceptor added")
+        if "TwitterImageUrlInterceptor" in text:
+            p.write_text(text, encoding="utf-8")
+            patched += 1
+            log(f"  ✓ {p.name}: interceptors added")
         else:
-            log(f"  ⚠ {f.name}: could not find insertion point for interceptor")
+            log(f"  ⚠ {p.name}: could not insert interceptors")
+
+    if patched == 0:
+        log("  ⚠ No OkHttpClient.Builder() found to patch")
 
 
 # ============================================================
-# STEP 4 — Add evictAllForCurrentBoard() to ImageCacheManager
+# 4. Ensure evictAllForCurrentBoard exists (refresh cache eviction)
 # ============================================================
 
 def patch_image_cache_manager():
-    log("\n=== STEP 4: Add evictAllForCurrentBoard() ===")
-
-    icm = None
-    for p in PROJECT_ROOT.glob("app/src/main/**/ImageCacheManager.kt"):
-        icm = p
-        break
+    log("\n=== Ensure ImageCacheManager.evictAllForCurrentBoard() ===")
+    icm = next(PROJECT_ROOT.glob("app/src/main/**/ImageCacheManager.kt"), None)
     if icm is None:
-        log("  ✗ ImageCacheManager.kt not found")
+        log("  ⚠ ImageCacheManager.kt not found")
         return False
 
     text = icm.read_text(encoding="utf-8", errors="ignore")
-
     if "fun evictAllForCurrentBoard" in text:
         log("  ✓ already present")
         return True
 
-    # Locate the object/class declaration and its opening brace
     m = re.search(r"(?:object|class)\s+ImageCacheManager", text)
     if not m:
-        log("  ✗ ImageCacheManager declaration not found")
+        log("  ⚠ ImageCacheManager declaration not found")
         return False
     brace_open = text.find("{", m.end())
     if brace_open < 0:
-        log("  ✗ opening brace not found")
+        log("  ⚠ opening brace not found")
         return False
 
-    # Add a saved-context field + eviction method at the top of the object
     addition = (
-        "\n"
-        "    @Volatile\n"
-        "    private var _savedContext: android.content.Context? = null\n"
-        "\n"
-        "    /**\n"
-        "     * Clears Coil's memory and disk caches so the next render of any\n"
-        "     * image URL re-fetches the remote bytes. Called by the refresh button\n"
-        "     * so failed Twitter images are retried without moving the item's position.\n"
-        "     */\n"
+        "\n    @Volatile\n"
+        "    private var _savedContext: android.content.Context? = null\n\n"
         "    fun evictAllForCurrentBoard() {\n"
         "        try {\n"
         "            val ctx = _savedContext ?: return\n"
@@ -301,26 +301,22 @@ def patch_image_cache_manager():
         "            loader.memoryCache?.clear()\n"
         "            loader.diskCache?.clear()\n"
         "        } catch (_: Throwable) {\n"
-        "            // ImageLoader may not be initialized yet\n"
         "        }\n"
         "    }\n"
     )
     text = text[:brace_open + 1] + addition + text[brace_open + 1:]
 
-    # Store the context inside applyImageLoader so evictAllForCurrentBoard can use it
     apply_m = re.search(r"fun\s+applyImageLoader\s*\(\s*(\w+)\s*:", text)
     if apply_m:
-        param_name = apply_m.group(1)
+        param = apply_m.group(1)
         body_open = text.find("{", apply_m.end())
         if body_open > 0:
             text = (
                 text[:body_open + 1]
-                + f"\n        _savedContext = {param_name}.applicationContext"
+                + f"\n        _savedContext = {param}.applicationContext"
                 + text[body_open + 1:]
             )
             log("  ✓ context stored in applyImageLoader")
-    else:
-        log("  ⚠ applyImageLoader not found — evictAllForCurrentBoard will no-op")
 
     icm.write_text(text, encoding="utf-8")
     log(f"  ✓ {icm.name}: evictAllForCurrentBoard added")
@@ -328,40 +324,28 @@ def patch_image_cache_manager():
 
 
 # ============================================================
-# STEP 5 — Verify the three compile errors are resolved
+# 5. Verify
 # ============================================================
 
 def verify():
-    log("\n=== STEP 5: Verify ===")
+    log("\n=== VERIFY ===")
     checks = []
 
-    # 1. No orphaned `data` before interceptor/class
+    shared = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterImageUrlInterceptor.kt"
+    checks.append(("TwitterImageUrlInterceptor.kt exists", shared.exists()))
+    if shared.exists():
+        t = shared.read_text(encoding="utf-8")
+        checks.append(("uses path extension before format=", "pathExt ?: queryFormat" in t))
+        checks.append(("retries jpg/png/webp when extensionless",
+                       'add("png")' in t and 'add("webp")' in t))
+
+    missing = []
     for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
         text = p.read_text(encoding="utf-8", errors="ignore")
-        if re.search(r"\bdata\s+private val noRefererInterceptor", text):
-            checks.append((f"{p.name}: orphaned data", False))
-            break
-        if re.search(r"\bdata\s*\n\s*class\s+\w+", text):
-            checks.append((f"{p.name}: orphaned data newline", False))
-            break
-    else:
-        checks.append(("No orphaned `data` before interceptor", True))
+        if "OkHttpClient.Builder()" in text and "TwitterImageUrlInterceptor" not in text:
+            missing.append(p.name)
+    checks.append((f"all OkHttp builders have normalizer ({missing or 'none'})", not missing))
 
-    # 2. Shared interceptor file exists
-    shared = PROJECT_ROOT / "app/src/main/java/com/example/util/NoRefererInterceptor.kt"
-    checks.append(("NoRefererInterceptor.kt exists", shared.exists()))
-    if shared.exists():
-        checks.append(("NoRefererInterceptor is an object",
-                       "object NoRefererInterceptor" in shared.read_text(encoding="utf-8")))
-
-    # 3. No `.addInterceptor(noRefererInterceptor)` (lowercase old ref) remains
-    old_refs = []
-    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        if ".addInterceptor(noRefererInterceptor)" in p.read_text(encoding="utf-8", errors="ignore"):
-            old_refs.append(p.name)
-    checks.append(("No old .addInterceptor(noRefererInterceptor)", not old_refs))
-
-    # 4. evictAllForCurrentBoard exists in ImageCacheManager
     icm_found = False
     for p in PROJECT_ROOT.glob("app/src/main/**/ImageCacheManager.kt"):
         if "fun evictAllForCurrentBoard" in p.read_text(encoding="utf-8", errors="ignore"):
@@ -369,29 +353,19 @@ def verify():
             break
     checks.append(("evictAllForCurrentBoard defined", icm_found))
 
-    # 5. Every OkHttpClient.Builder() has the interceptor added
-    missing_interceptor = []
-    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        if "OkHttpClient.Builder()" in text:
-            if "NoRefererInterceptor.instance" not in text:
-                missing_interceptor.append(p.name)
-    checks.append((f"All OkHttp builders patched ({missing_interceptor or 'none'})",
-                   not missing_interceptor))
-
     all_ok = True
     for name, ok in checks:
         log(f"  {'✓' if ok else '✗'} {name}")
         if not ok: all_ok = False
 
     if not all_ok:
-        log("\n✗ VERIFICATION FAILED — aborting before build")
+        log("\n✗ VERIFICATION FAILED")
         sys.exit(1)
     log("  ✓ all checks passed")
 
 
 # ============================================================
-# Build pipeline (same as v1)
+# Build pipeline
 # ============================================================
 
 def ensure_release_keystore():
@@ -421,8 +395,7 @@ def ensure_gradle_wrapper():
         log("  ✓ all present"); return
     for p in (gw, gwb, jar):
         if not p.exists() or p.stat().st_size == 0:
-            log(f"  ✗ missing {p.name}")
-            sys.exit(1)
+            log(f"  ✗ missing {p.name}"); sys.exit(1)
     log("  ✓ using existing wrapper files")
 
 
@@ -455,7 +428,7 @@ def setup_git():
     for n in (KEYSTORE_FILE, "debug.keystore"):
         if (PROJECT_ROOT / n).exists(): run(["git", "add", "-f", n], check=False)
     if subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip():
-        run(["git", "commit", "-m", "Fix Twitter images + refresh (v2: shared interceptor, evict method)"])
+        run(["git", "commit", "-m", "Fix Twitter images: normalize format= to path extension"])
 
 
 def gh_user():
@@ -548,14 +521,14 @@ def move_apk(dl):
 
 def main():
     log("=" * 70)
-    log("PinBoard — Fix Twitter/X images + refresh (v2)")
+    log("PinBoard — Fix Twitter image 404s (format vs extension mismatch)")
     log("=" * 70)
     if not (PROJECT_ROOT / "app/build.gradle.kts").exists(): sys.exit(1)
     for t in ("git", "gh", "keytool"):
         if not tool_available(t): sys.exit(1)
 
+    create_twitter_interceptor()
     cleanup_v1_interceptor()
-    create_shared_interceptor()
     patch_okhttp_builders()
     patch_image_cache_manager()
     verify()

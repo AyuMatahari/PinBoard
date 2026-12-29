@@ -49,6 +49,7 @@ class PinterestRepository {
     }
 
     private val client = OkHttpClient.Builder()
+        .addInterceptor(com.example.util.TwitterImageUrlInterceptor)
         .addInterceptor(com.example.util.NoRefererInterceptor.instance)
         .cookieJar(cookieJar)
         .connectTimeout(15, TimeUnit.SECONDS)

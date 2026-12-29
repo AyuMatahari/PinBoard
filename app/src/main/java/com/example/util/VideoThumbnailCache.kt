@@ -24,6 +24,7 @@ import java.util.concurrent.TimeUnit
 object VideoThumbnailCache {
 
     private val client = OkHttpClient.Builder()
+        .addInterceptor(com.example.util.TwitterImageUrlInterceptor)
         .addInterceptor(com.example.util.NoRefererInterceptor.instance)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
