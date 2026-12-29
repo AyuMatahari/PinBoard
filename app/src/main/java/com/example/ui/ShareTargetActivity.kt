@@ -469,24 +469,24 @@ private fun FloatingShareDialog(
                                         Icon(Icons.Default.Check, null, tint = Color.White, modifier = Modifier.size(14.dp))
                                         Spacer(Modifier.width(6.dp))
                                     }
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        if (!(selectedBoardIds == board.id)) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(8.dp)
-                                                    .clip(CircleShape)
-                                                    .background(Color(0xFFE53935))
-                                            )
-                                            Spacer(modifier = Modifier.width(6.dp))
-                                        }
-                                        Text(
+Row(verticalAlignment = Alignment.CenterVertically) {
+    if (!(selectedBoardIds.contains(board.id))) {
+        Box(
+            modifier = Modifier
+                .size(8.dp)
+                .clip(CircleShape)
+                .background(Color(0xFFE53935))
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+    }
+    Text(
                                         board.title,
                                         fontSize = 13.sp,
                                         fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                                         color = if (isSelected) Color.White else PinterestBlack,
                                         maxLines = 1, overflow = TextOverflow.Ellipsis
                                     )
-                                    }
+}
                                     if (board.isDefault) {
                                         Spacer(Modifier.width(4.dp))
                                         Text("(Default)", fontSize = 10.sp,
