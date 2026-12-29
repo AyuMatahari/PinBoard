@@ -18,17 +18,7 @@ import java.io.OutputStream
 import java.io.PushbackInputStream
 import java.util.concurrent.TimeUnit
 
-data private val noRefererInterceptor = okhttp3.Interceptor { chain ->
-    val req = chain.request()
-    val host = req.url.host.lowercase()
-    if (host.endsWith("twimg.com") || host.endsWith("twitter.com") || host.endsWith("x.com")) {
-        chain.proceed(req.newBuilder().removeHeader("Referer").build())
-    } else {
-        chain.proceed(req)
-    }
-}
-
-class DownloadProgress(
+data class DownloadProgress(
     val current: Int,
     val total: Int,
     val currentPinTitle: String,
@@ -39,7 +29,7 @@ class DownloadProgress(
 
 object Downloader {
     private val client = OkHttpClient.Builder()
-        .addInterceptor(noRefererInterceptor)
+        .addInterceptor(com.example.util.NoRefererInterceptor.instance)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(30, TimeUnit.SECONDS)
         .followRedirects(true)

@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """
-PinBoard Gallery — Fix Twitter/X image loading + refresh button.
+PinBoard Gallery — Fix Twitter image loading + refresh (v2).
 
-1. Normalizes legacy pbs.twimg.com URLs (ID.jpg:large -> ID?format=jpg&name=large)
-   wherever they appear in the codebase (URL builders, LinkExtractor, etc.).
-2. Adds an OkHttp interceptor that strips the Referer header for twimg.com hosts
-   so pbs.twimg.com returns 200 instead of 403/351.
-3. Fixes the refresh button to evict the image cache entry and re-fetch,
-   without moving the item's position in the board.
-4. Runs the existing GitHub build pipeline and moves the APK.
+Fixes the compilation errors from v1:
+  - removes the wrongly-inserted `private val noRefererInterceptor`
+    and the orphaned `data` modifier before `class Downloader`
+  - moves the interceptor to a shared public object
+  - adds evictAllForCurrentBoard() to ImageCacheManager
+  - re-patches every OkHttpClient.Builder() to reference the shared object
 """
 import os, re, sys, json, time, shutil, datetime, subprocess, urllib.request
 from pathlib import Path
@@ -79,214 +78,306 @@ def tool_available(name):
 
 
 # ============================================================
-# 1. Normalize legacy Twitter image URLs everywhere
+# STEP 1 — Clean up the wrong injection from v1
 # ============================================================
 
-LEGACY_TWIMG = re.compile(
-    r"(https?://pbs\.twimg\.com/media/[A-Za-z0-9_-]+)\.(jpg|jpeg|png|webp):(?:[a-z0-9]+)"
+# Exact text the v1 script inserted
+V1_INTERCEPTOR = (
+    "private val noRefererInterceptor = okhttp3.Interceptor { chain ->\n"
+    "    val req = chain.request()\n"
+    "    val host = req.url.host.lowercase()\n"
+    "    if (host.endsWith(\"twimg.com\") || host.endsWith(\"twitter.com\") || host.endsWith(\"x.com\")) {\n"
+    "        chain.proceed(req.newBuilder().removeHeader(\"Referer\").build())\n"
+    "    } else {\n"
+    "        chain.proceed(req)\n"
+    "    }\n"
+    "}\n"
 )
 
-def normalize_twimg_url(m):
-    base, ext = m.group(1), m.group(2).lower()
-    return f"{base}?format={ext}&name=large"
+V1_INTERCEPTOR_RE = re.compile(
+    r"private val noRefererInterceptor = okhttp3\.Interceptor \{ chain ->\n"
+    r"    val req = chain\.request\(\)\n"
+    r"    val host = req\.url\.host\.lowercase\(\)\n"
+    r"    if \(host\.endsWith\(\"twimg\.com\"\) \|\| host\.endsWith\(\"twitter\.com\"\) \|\| host\.endsWith\(\"x\.com\"\)\) \{\n"
+    r"        chain\.proceed\(req\.newBuilder\(\)\.removeHeader\(\"Referer\"\)\.build\(\)\)\n"
+    r"    \} else \{\n"
+    r"        chain\.proceed\(req\)\n"
+    r"    \}\n"
+    r"\}\n\n?"
+)
 
-def patch_twimg_url_normalization():
-    log("\n=== PATCH 1: Normalize legacy pbs.twimg.com URLs ===")
-    changed_files = []
+def cleanup_v1_interceptor():
+    log("\n=== STEP 1: Clean up v1 interceptor injection ===")
+    cleaned = []
 
-    # Direct replacement in all .kt files
     for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
         text = p.read_text(encoding="utf-8", errors="ignore")
-        new = LEGACY_TWIMG.sub(normalize_twimg_url, text)
-        if new != text:
-            p.write_text(new, encoding="utf-8")
-            changed_files.append(p.name)
-            log(f"  ✓ {p.name}: legacy URLs normalized")
+        orig = text
+        notes = []
 
-    # Also add a runtime normalizer in ImageMimeUtils for URLs that arrive
-    # from the network after the build (e.g. API responses).
-    imu = PROJECT_ROOT / "app/src/main/java/com/example/util/ImageMimeUtils.kt"
-    if imu.exists():
-        t = imu.read_text(encoding="utf-8")
-        if "fun normalizeTwitterImageUrl" not in t:
-            last_brace = t.rfind("}")
-            helper = (
-                "\n    // ---------- Twitter image URL normalization ----------\n"
-                "    private val TWIMG_LEGACY = Regex(\"\"\"(https?://pbs\\.twimg\\.com/media/[A-Za-z0-9_-]+)\\.(jpg|jpeg|png|webp):[a-z0-9]+\"\"\")\n"
-                "\n"
-                "    fun normalizeTwitterImageUrl(url: String): String {\n"
-                "        if (url.isBlank()) return url\n"
-                "        return TWIMG_LEGACY.replace(url) { m ->\n"
-                "            val base = m.groupValues[1]\n"
-                "            val ext = m.groupValues[2].lowercase()\n"
-                "            \"$base?format=$ext&name=large\"\n"
-                "        }\n"
-                "    }\n"
+        # Remove the exact declaration (with its trailing newlines)
+        if V1_INTERCEPTOR in text or "noRefererInterceptor" in text:
+            new_text = V1_INTERCEPTOR_RE.sub("", text)
+            if new_text != text:
+                notes.append("declaration removed")
+                text = new_text
+
+            # Remove any .addInterceptor(noRefererInterceptor) references
+            new_text = re.sub(
+                r"\s*\.addInterceptor\(noRefererInterceptor\)\s*(?=\n)",
+                "",
+                text,
             )
-            t = t[:last_brace] + helper + t[last_brace:]
-            imu.write_text(t, encoding="utf-8")
-            log("  ✓ ImageMimeUtils: normalizeTwitterImageUrl() added")
-        else:
-            log("  ✓ ImageMimeUtils: already has normalizeTwitterImageUrl")
+            if new_text != text:
+                notes.append("call removed")
+                text = new_text
 
-    if not changed_files:
-        log("  · no legacy URLs found in source (runtime normalizer still added)")
+        # Fix orphaned `data` before `class` (the Downloader.kt breakage)
+        # Cases:
+        #   "data \nclass Foo" → "data class Foo"
+        #   "data \n\nclass Foo" → "data class Foo"
+        #   "data class Foo" → "data class Foo" (no-op)
+        new_text = re.sub(r"\bdata\s*\n+\s*(class\s+\w)", r"data \1", text)
+        if new_text != text:
+            notes.append("data class repaired")
+            text = new_text
+
+        if text != orig:
+            p.write_text(text, encoding="utf-8")
+            cleaned.append(p.name)
+            log(f"  ✓ {p.name}: {', '.join(notes)}")
+
+    if not cleaned:
+        log("  · nothing to clean (already clean)")
+    return cleaned
 
 
 # ============================================================
-# 2. Strip Referer header for twimg.com (OkHttp interceptor)
+# STEP 2 — Create the shared NoRefererInterceptor.kt
 # ============================================================
 
-def patch_okhttp_no_referer():
-    log("\n=== PATCH 2: OkHttp interceptor — no Referer for twimg.com ===")
+SHARED_INTERCEPTOR = '''package com.example.util
 
-    # Find the OkHttp client builder(s)
-    candidates = [
+import okhttp3.Interceptor
+
+/**
+ * Strips the Referer header for Twitter/X image hosts.
+ *
+ * pbs.twimg.com returns 403 when a cross-origin Referer is present and 200
+ * when it is absent — this is the documented reason images stop loading in
+ * third-party clients. Using a shared object avoids declaring the same
+ * private interceptor in multiple files (which caused a visibility error).
+ */
+object NoRefererInterceptor {
+
+    val instance: Interceptor = Interceptor { chain ->
+        val request = chain.request()
+        val host = request.url.host.lowercase()
+        if (host.endsWith("twimg.com")
+            || host.endsWith("twitter.com")
+            || host.endsWith("x.com")
+        ) {
+            chain.proceed(request.newBuilder().removeHeader("Referer").build())
+        } else {
+            chain.proceed(request)
+        }
+    }
+}
+'''
+
+def create_shared_interceptor():
+    log("\n=== STEP 2: Create shared NoRefererInterceptor.kt ===")
+    f = PROJECT_ROOT / "app/src/main/java/com/example/util/NoRefererInterceptor.kt"
+    if f.exists() and "object NoRefererInterceptor" in f.read_text(encoding="utf-8"):
+        log("  ✓ already exists")
+        return
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(SHARED_INTERCEPTOR, encoding="utf-8")
+    log("  ✓ created")
+
+
+# ============================================================
+# STEP 3 — Patch OkHttpClient.Builder() to add the interceptor
+# ============================================================
+
+def patch_okhttp_builders():
+    log("\n=== STEP 3: Add shared interceptor to OkHttpClient.Builder() ===")
+
+    # Only these files are known to build an OkHttpClient
+    targets = [
         PROJECT_ROOT / "app/src/main/java/com/example/util/Downloader.kt",
+        PROJECT_ROOT / "app/src/main/java/com/example/util/ImageLinkResolver.kt",
         PROJECT_ROOT / "app/src/main/java/com/example/data/PinterestRepository.kt",
-        PROJECT_ROOT / "app/src/main/java/com/example/util/ImageCacheManager.kt",
     ]
-    candidates += list(PROJECT_ROOT.glob("app/src/main/**/*.kt"))
+    # Also search globally to catch any others
+    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
+        if p not in targets:
+            targets.append(p)
 
-    interceptor_code = (
-        "private val noRefererInterceptor = okhttp3.Interceptor { chain ->\n"
-        "    val req = chain.request()\n"
-        "    val host = req.url.host.lowercase()\n"
-        "    if (host.endsWith(\"twimg.com\") || host.endsWith(\"twitter.com\") || host.endsWith(\"x.com\")) {\n"
-        "        chain.proceed(req.newBuilder().removeHeader(\"Referer\").build())\n"
-        "    } else {\n"
-        "        chain.proceed(req)\n"
-        "    }\n"
-        "}\n"
-    )
-
-    patched = False
-    for f in candidates:
-        if not f.exists(): continue
-        text = f.read_text(encoding="utf-8", errors="ignore")
-        if "noRefererInterceptor" in text:
-            log(f"  ✓ {f.name}: already patched")
-            patched = True
+    # Also add interceptor to Coil's ImageLoader if present in ImageCacheManager
+    for f in targets:
+        if not f.exists():
             continue
+        text = f.read_text(encoding="utf-8", errors="ignore")
         if "OkHttpClient.Builder()" not in text:
             continue
+        if "NoRefererInterceptor.instance" in text:
+            log(f"  ✓ {f.name}: already has NoRefererInterceptor.instance")
+            continue
 
-        # Insert interceptor code before the class/object that builds the client
-        # Find the first OkHttpClient.Builder() and insert before its enclosing class
-        m = re.search(r"class\s+\w+", text)
-        if not m: continue
-        insert_at = m.start()
-        text = text[:insert_at] + interceptor_code + "\n" + text[insert_at:]
-
-        # Add .addInterceptor(noRefererInterceptor) to the builder
-        text = re.sub(
+        # Insert `.addInterceptor(com.example.util.NoRefererInterceptor.instance)`
+        # immediately after OkHttpClient.Builder() — inside the chain.
+        # Handle both single-line and multi-line builders.
+        patched = re.sub(
             r"(OkHttpClient\.Builder\(\)\s*\n)",
-            r"\1        .addInterceptor(noRefererInterceptor)\n",
+            r"\1        .addInterceptor(com.example.util.NoRefererInterceptor.instance)\n",
             text,
             count=1,
         )
-        f.write_text(text, encoding="utf-8")
-        log(f"  ✓ {f.name}: noRefererInterceptor added")
-        patched = True
 
-    if not patched:
-        log("  ⚠ No OkHttpClient.Builder() found in expected files")
-        log("    If the app uses Coil's ImageLoader instead, Coil's network client")
-        log("    also needs the interceptor. This script covers OkHttp paths.")
+        # Also handle the case where builder is chained on the same line:
+        # OkHttpClient.Builder().connectTimeout(...)
+        if patched == text:
+            patched = re.sub(
+                r"(OkHttpClient\.Builder\(\))(\s*\.)",
+                r"\1\n        .addInterceptor(com.example.util.NoRefererInterceptor.instance)\2",
+                text,
+                count=1,
+            )
+
+        if patched != text:
+            f.write_text(patched, encoding="utf-8")
+            log(f"  ✓ {f.name}: interceptor added")
+        else:
+            log(f"  ⚠ {f.name}: could not find insertion point for interceptor")
 
 
 # ============================================================
-# 3. Fix refresh button — evict cache + re-fetch
+# STEP 4 — Add evictAllForCurrentBoard() to ImageCacheManager
 # ============================================================
 
-def patch_refresh():
-    log("\n=== PATCH 3: Refresh button — evict cache + re-fetch ===")
+def patch_image_cache_manager():
+    log("\n=== STEP 4: Add evictAllForCurrentBoard() ===")
 
-    # Look for the refresh handler in the ViewModel
-    vm = PROJECT_ROOT / "app/src/main/java/com/example/viewmodel/PinBoardViewModel.kt"
-    if not vm.exists():
-        log("  ✗ PinBoardViewModel.kt not found")
+    icm = None
+    for p in PROJECT_ROOT.glob("app/src/main/**/ImageCacheManager.kt"):
+        icm = p
+        break
+    if icm is None:
+        log("  ✗ ImageCacheManager.kt not found")
         return False
 
-    text = vm.read_text(encoding="utf-8", errors="ignore")
+    text = icm.read_text(encoding="utf-8", errors="ignore")
 
-    # Look for an existing refresh function
-    refresh_patterns = [
-        r"fun\s+refresh\w*\s*\([^)]*\)\s*\{",
-        r"fun\s+retry\w*\s*\([^)]*\)\s*\{",
-    ]
-    found = None
-    for pat in refresh_patterns:
-        m = re.search(pat, text)
-        if m:
-            found = m
-            break
-
-    if not found:
-        log("  ⚠ No refresh/retry function found in ViewModel")
-        log("    The refresh button may call a different function. Search manually for")
-        log("    the onClick handler in PinBoardGalleryScreen.kt.")
-        return False
-
-    func_start = found.start()
-    # Find the function body
-    brace = text.find("{", func_start)
-    depth = 1
-    i = brace + 1
-    while i < len(text) and depth > 0:
-        if text[i] == "{": depth += 1
-        elif text[i] == "}": depth -= 1
-        i += 1
-    body_end = i
-
-    body = text[brace:body_end]
-
-    # Check if it already evicts cache
-    if "ImageCacheManager.evict" in body or "memoryCache.clear" in body or "diskCache.clear" in body:
-        log("  ✓ refresh already evicts image cache")
+    if "fun evictAllForCurrentBoard" in text:
+        log("  ✓ already present")
         return True
 
-    # Inject cache eviction at the start of the refresh body
-    eviction = (
-        "\n        // Evict cached failure so Coil re-fetches the remote image\n"
-        "        com.example.util.ImageCacheManager.evictAllForCurrentBoard()\n"
+    # Locate the object/class declaration and its opening brace
+    m = re.search(r"(?:object|class)\s+ImageCacheManager", text)
+    if not m:
+        log("  ✗ ImageCacheManager declaration not found")
+        return False
+    brace_open = text.find("{", m.end())
+    if brace_open < 0:
+        log("  ✗ opening brace not found")
+        return False
+
+    # Add a saved-context field + eviction method at the top of the object
+    addition = (
+        "\n"
+        "    @Volatile\n"
+        "    private var _savedContext: android.content.Context? = null\n"
+        "\n"
+        "    /**\n"
+        "     * Clears Coil's memory and disk caches so the next render of any\n"
+        "     * image URL re-fetches the remote bytes. Called by the refresh button\n"
+        "     * so failed Twitter images are retried without moving the item's position.\n"
+        "     */\n"
+        "    fun evictAllForCurrentBoard() {\n"
+        "        try {\n"
+        "            val ctx = _savedContext ?: return\n"
+        "            val loader = coil.Coil.imageLoader(ctx)\n"
+        "            loader.memoryCache?.clear()\n"
+        "            loader.diskCache?.clear()\n"
+        "        } catch (_: Throwable) {\n"
+        "            // ImageLoader may not be initialized yet\n"
+        "        }\n"
+        "    }\n"
     )
-    new_body = body[:1] + eviction + body[1:]
-    text = text[:brace] + new_body + text[body_end:]
-    vm.write_text(text, encoding="utf-8")
-    log(f"  ✓ {vm.name}: cache eviction injected into refresh")
+    text = text[:brace_open + 1] + addition + text[brace_open + 1:]
+
+    # Store the context inside applyImageLoader so evictAllForCurrentBoard can use it
+    apply_m = re.search(r"fun\s+applyImageLoader\s*\(\s*(\w+)\s*:", text)
+    if apply_m:
+        param_name = apply_m.group(1)
+        body_open = text.find("{", apply_m.end())
+        if body_open > 0:
+            text = (
+                text[:body_open + 1]
+                + f"\n        _savedContext = {param_name}.applicationContext"
+                + text[body_open + 1:]
+            )
+            log("  ✓ context stored in applyImageLoader")
+    else:
+        log("  ⚠ applyImageLoader not found — evictAllForCurrentBoard will no-op")
+
+    icm.write_text(text, encoding="utf-8")
+    log(f"  ✓ {icm.name}: evictAllForCurrentBoard added")
     return True
 
 
 # ============================================================
-# 4. Verify
+# STEP 5 — Verify the three compile errors are resolved
 # ============================================================
 
 def verify():
-    log("\n=== VERIFY ===")
+    log("\n=== STEP 5: Verify ===")
     checks = []
 
-    # Check normalizer exists
-    imu = PROJECT_ROOT / "app/src/main/java/com/example/util/ImageMimeUtils.kt"
-    if imu.exists():
-        t = imu.read_text(encoding="utf-8", errors="ignore")
-        checks.append(("ImageMimeUtils has normalizeTwitterImageUrl",
-                       "fun normalizeTwitterImageUrl" in t))
-
-    # Check no legacy URLs remain in source
-    legacy_found = []
+    # 1. No orphaned `data` before interceptor/class
     for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        if LEGACY_TWIMG.search(p.read_text(encoding="utf-8", errors="ignore")):
-            legacy_found.append(p.name)
-    checks.append(("No legacy pbs.twimg.com URLs in source", not legacy_found))
-
-    # Check interceptor
-    interceptor_found = False
-    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        if "noRefererInterceptor" in p.read_text(encoding="utf-8", errors="ignore"):
-            interceptor_found = True
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        if re.search(r"\bdata\s+private val noRefererInterceptor", text):
+            checks.append((f"{p.name}: orphaned data", False))
             break
-    checks.append(("noRefererInterceptor present", interceptor_found))
+        if re.search(r"\bdata\s*\n\s*class\s+\w+", text):
+            checks.append((f"{p.name}: orphaned data newline", False))
+            break
+    else:
+        checks.append(("No orphaned `data` before interceptor", True))
+
+    # 2. Shared interceptor file exists
+    shared = PROJECT_ROOT / "app/src/main/java/com/example/util/NoRefererInterceptor.kt"
+    checks.append(("NoRefererInterceptor.kt exists", shared.exists()))
+    if shared.exists():
+        checks.append(("NoRefererInterceptor is an object",
+                       "object NoRefererInterceptor" in shared.read_text(encoding="utf-8")))
+
+    # 3. No `.addInterceptor(noRefererInterceptor)` (lowercase old ref) remains
+    old_refs = []
+    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
+        if ".addInterceptor(noRefererInterceptor)" in p.read_text(encoding="utf-8", errors="ignore"):
+            old_refs.append(p.name)
+    checks.append(("No old .addInterceptor(noRefererInterceptor)", not old_refs))
+
+    # 4. evictAllForCurrentBoard exists in ImageCacheManager
+    icm_found = False
+    for p in PROJECT_ROOT.glob("app/src/main/**/ImageCacheManager.kt"):
+        if "fun evictAllForCurrentBoard" in p.read_text(encoding="utf-8", errors="ignore"):
+            icm_found = True
+            break
+    checks.append(("evictAllForCurrentBoard defined", icm_found))
+
+    # 5. Every OkHttpClient.Builder() has the interceptor added
+    missing_interceptor = []
+    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        if "OkHttpClient.Builder()" in text:
+            if "NoRefererInterceptor.instance" not in text:
+                missing_interceptor.append(p.name)
+    checks.append((f"All OkHttp builders patched ({missing_interceptor or 'none'})",
+                   not missing_interceptor))
 
     all_ok = True
     for name, ok in checks:
@@ -294,12 +385,13 @@ def verify():
         if not ok: all_ok = False
 
     if not all_ok:
-        log("\n⚠ Some checks failed — build may still work but review the output")
-    return all_ok
+        log("\n✗ VERIFICATION FAILED — aborting before build")
+        sys.exit(1)
+    log("  ✓ all checks passed")
 
 
 # ============================================================
-# Build pipeline (reuses your existing pattern)
+# Build pipeline (same as v1)
 # ============================================================
 
 def ensure_release_keystore():
@@ -327,7 +419,6 @@ def ensure_gradle_wrapper():
     jar = PROJECT_ROOT / "gradle/wrapper/gradle-wrapper.jar"
     if gw.exists() and gwb.exists() and jar.exists():
         log("  ✓ all present"); return
-    # Fallback: use existing files if present
     for p in (gw, gwb, jar):
         if not p.exists() or p.stat().st_size == 0:
             log(f"  ✗ missing {p.name}")
@@ -364,7 +455,7 @@ def setup_git():
     for n in (KEYSTORE_FILE, "debug.keystore"):
         if (PROJECT_ROOT / n).exists(): run(["git", "add", "-f", n], check=False)
     if subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip():
-        run(["git", "commit", "-m", "Fix Twitter images: modern URL format + no Referer + refresh cache evict"])
+        run(["git", "commit", "-m", "Fix Twitter images + refresh (v2: shared interceptor, evict method)"])
 
 
 def gh_user():
@@ -457,15 +548,16 @@ def move_apk(dl):
 
 def main():
     log("=" * 70)
-    log("PinBoard — Fix Twitter/X images + refresh")
+    log("PinBoard — Fix Twitter/X images + refresh (v2)")
     log("=" * 70)
     if not (PROJECT_ROOT / "app/build.gradle.kts").exists(): sys.exit(1)
     for t in ("git", "gh", "keytool"):
         if not tool_available(t): sys.exit(1)
 
-    patch_twimg_url_normalization()
-    patch_okhttp_no_referer()
-    patch_refresh()
+    cleanup_v1_interceptor()
+    create_shared_interceptor()
+    patch_okhttp_builders()
+    patch_image_cache_manager()
     verify()
 
     ensure_release_keystore()

@@ -8,6 +8,25 @@ import coil.memory.MemoryCache
 import java.io.File
 
 object ImageCacheManager {
+    @Volatile
+    private var _savedContext: android.content.Context? = null
+
+    /**
+     * Clears Coil's memory and disk caches so the next render of any
+     * image URL re-fetches the remote bytes. Called by the refresh button
+     * so failed Twitter images are retried without moving the item's position.
+     */
+    fun evictAllForCurrentBoard() {
+        try {
+            val ctx = _savedContext ?: return
+            val loader = coil.Coil.imageLoader(ctx)
+            loader.memoryCache?.clear()
+            loader.diskCache?.clear()
+        } catch (_: Throwable) {
+            // ImageLoader may not be initialized yet
+        }
+    }
+
     private const val PREFS_NAME = "image_cache_prefs"
     private const val KEY_MAX_DISK_CACHE_MB = "max_disk_cache_mb"
     const val DEFAULT_MAX_DISK_CACHE_MB = 512
@@ -30,6 +49,7 @@ object ImageCacheManager {
     }
 
     fun applyImageLoader(context: Context, maxMb: Int = getMaxDiskCacheMb(context)) {
+        _savedContext = context.applicationContext
         val cacheDirectory = context.cacheDir.resolve("image_cache")
         val imageLoader = ImageLoader.Builder(context)
             .components {

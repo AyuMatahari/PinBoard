@@ -1135,6 +1135,7 @@ private suspend fun prepareImageUriForPin(context: Context, pin: PinItem): Pair<
             }
         }
         val client = okhttp3.OkHttpClient.Builder()
+        .addInterceptor(com.example.util.NoRefererInterceptor.instance)
             .connectTimeout(10, java.util.concurrent.TimeUnit.SECONDS)
             .readTimeout(15, java.util.concurrent.TimeUnit.SECONDS)
             .build()
