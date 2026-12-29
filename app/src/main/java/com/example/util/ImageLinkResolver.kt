@@ -14,7 +14,17 @@ import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * Data class representing an extracted image candidate for scoring.
+ * Data private val noRefererInterceptor = okhttp3.Interceptor { chain ->
+    val req = chain.request()
+    val host = req.url.host.lowercase()
+    if (host.endsWith("twimg.com") || host.endsWith("twitter.com") || host.endsWith("x.com")) {
+        chain.proceed(req.newBuilder().removeHeader("Referer").build())
+    } else {
+        chain.proceed(req)
+    }
+}
+
+class representing an extracted image candidate for scoring.
  * Based on the two-pass browserless extraction architecture.
  */
 data class ImageCandidate(
@@ -32,6 +42,7 @@ data class ImageCandidate(
 object ImageLinkResolver {
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
+        .addInterceptor(noRefererInterceptor)
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .followRedirects(true)

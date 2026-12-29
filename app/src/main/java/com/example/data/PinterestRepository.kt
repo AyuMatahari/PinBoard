@@ -27,6 +27,16 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.regex.Pattern
 
+private val noRefererInterceptor = okhttp3.Interceptor { chain ->
+    val req = chain.request()
+    val host = req.url.host.lowercase()
+    if (host.endsWith("twimg.com") || host.endsWith("twitter.com") || host.endsWith("x.com")) {
+        chain.proceed(req.newBuilder().removeHeader("Referer").build())
+    } else {
+        chain.proceed(req)
+    }
+}
+
 class PinterestRepository {
 
     // In-memory cookie jar to retain session cookies and csrftoken across requests
@@ -49,6 +59,7 @@ class PinterestRepository {
     }
 
     private val client = OkHttpClient.Builder()
+        .addInterceptor(noRefererInterceptor)
         .cookieJar(cookieJar)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(15, TimeUnit.SECONDS)

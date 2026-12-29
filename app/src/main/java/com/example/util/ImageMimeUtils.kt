@@ -184,4 +184,16 @@ object ImageMimeUtils {
         return null
     }
 
+
+    // ---------- Twitter image URL normalization ----------
+    private val TWIMG_LEGACY = Regex("""(https?://pbs\.twimg\.com/media/[A-Za-z0-9_-]+)\.(jpg|jpeg|png|webp):[a-z0-9]+""")
+
+    fun normalizeTwitterImageUrl(url: String): String {
+        if (url.isBlank()) return url
+        return TWIMG_LEGACY.replace(url) { m ->
+            val base = m.groupValues[1]
+            val ext = m.groupValues[2].lowercase()
+            "$base?format=$ext&name=large"
+        }
+    }
 }

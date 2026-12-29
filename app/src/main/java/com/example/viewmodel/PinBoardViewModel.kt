@@ -119,6 +119,9 @@ class PinBoardViewModel(
     val imageRefreshCounters: StateFlow<Map<String, Int>> = _imageRefreshCounters.asStateFlow()
 
     fun refreshImage(pinId: String) {
+        // Evict cached failure so Coil re-fetches the remote image
+        com.example.util.ImageCacheManager.evictAllForCurrentBoard()
+
         val current = _imageRefreshCounters.value[pinId] ?: 0
         _imageRefreshCounters.value = _imageRefreshCounters.value + (pinId to (current + 1))
     }
