@@ -139,8 +139,20 @@ object Downloader {
     }
     private fun downloadVideoInternal(context: Context, pin: PinItem): Boolean {
         try {
-            val videoUrl = pin.videoUrl ?: pin.imageUrl
-            if (videoUrl.isBlank()) return false
+            val rawUrl = pin.videoUrl ?: pin.imageUrl
+            if (rawUrl.isBlank()) return false
+            // Resolve x.com / twitter.com status URLs to direct media URLs
+            // so we download image bytes instead of the X HTML page.
+            val videoUrl = if (com.example.util.TwitterUrlResolver.isTweetUrl(rawUrl)) {
+                val resolved = com.example.util.TwitterUrlResolver.resolveToMediaUrls(
+                    rawUrl, preferVideo = pin.isVideo
+                )
+                if (resolved.isEmpty()) {
+                    android.util.Log.w("Downloader", "Could not resolve tweet media URL: $rawUrl")
+                    return false
+                }
+                resolved.first()
+            } else rawUrl
             // YouTube videos cannot be downloaded directly (requires proprietary streaming)
             if (ImageMimeUtils.isYouTubeUrl(videoUrl)) {
                 android.util.Log.w("Downloader", "YouTube videos cannot be downloaded directly")

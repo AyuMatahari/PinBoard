@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
 """
-PinBoard Gallery — Fix Twitter/X image 404s caused by format/extension mismatch.
+PinBoard Gallery — Resolve x.com/twitter.com tweet URLs to direct
+pbs.twimg.com media URLs, without a browser.
 
-Creates TwitterImageUrlInterceptor.kt and adds it to every OkHttpClient.Builder()
-used by the app. Runs the GitHub build pipeline and moves the APK.
+Fixes the "downloaded image is actually an HTML page" problem:
+  - adds TwitterUrlResolver.kt (FxTwitter -> vxTwitter -> syndication)
+  - rewrites TwitterImageUrlInterceptor.kt to resolve x.com status URLs
+    to direct media URLs before Coil fetches them
+  - patches Downloader.kt to resolve tweet URLs before downloading
+  - ensures ImageCacheManager.evictAllForCurrentBoard() exists (refresh)
 """
 import os, re, sys, json, time, shutil, datetime, subprocess, urllib.request
 from pathlib import Path
@@ -74,7 +79,188 @@ def tool_available(name):
 
 
 # ============================================================
-# 1. Create the URL-normalizing interceptor
+# 1. TwitterUrlResolver.kt
+# ============================================================
+
+RESOLVER_KT = r'''package com.example.util
+
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+
+/**
+ * Resolves x.com / twitter.com status URLs (and t.co redirects) to direct
+ * pbs.twimg.com / video.twimg.com media URLs, without a browser or auth.
+ *
+ * The X web page now requires JavaScript, so fetching a tweet URL directly
+ * returns HTML ("JavaScript is not available"). The public JSON APIs below
+ * return the real media URLs instead:
+ *
+ *   1. api.fxtwitter.com     (FixTweet — no auth, no key)
+ *   2. api.vxtwitter.com     (backup)
+ *   3. cdn.syndication.twimg.com (X's own public embed endpoint)
+ */
+object TwitterUrlResolver {
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(10, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private val tweetHosts = setOf(
+        "x.com", "www.x.com", "mobile.x.com",
+        "twitter.com", "www.twitter.com", "mobile.twitter.com"
+    )
+    private val statusRegex = Regex("""/status(?:es)?/(\d+)""")
+    private val hostRegex = Regex("""^https?://([^/]+)""")
+
+    fun isTweetUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val u = url.trim()
+        val host = hostOf(u) ?: return false
+        if (host == "t.co") return true
+        return host in tweetHosts && statusRegex.containsMatchIn(u)
+    }
+
+    fun extractTweetId(url: String): String? {
+        var u = url.trim()
+        if (hostOf(u) == "t.co") {
+            val resolved = resolveRedirect(u)
+            if (resolved != null) u = resolved
+        }
+        return statusRegex.find(u)?.groupValues?.getOrNull(1)
+    }
+
+    /**
+     * Returns direct media URLs (photos first, then videos by default).
+     * @param preferVideo put video URLs first (for pins flagged isVideo)
+     */
+    fun resolveToMediaUrls(url: String, preferVideo: Boolean = false): List<String> {
+        val id = extractTweetId(url) ?: return emptyList()
+        val out = mutableListOf<String>()
+
+        // 1. FxTwitter
+        try {
+            val json = getJson("https://api.fxtwitter.com/i/status/$id")
+            if (json != null) {
+                val media = json.optJSONObject("tweet")?.optJSONObject("media")
+                if (media != null) {
+                    val photos = media.optJSONArray("photos")
+                    val videos = media.optJSONArray("videos")
+                    if (preferVideo) { collect(videos, out); collect(photos, out) }
+                    else { collect(photos, out); collect(videos, out) }
+                }
+            }
+        } catch (_: Throwable) {}
+
+        if (out.isNotEmpty()) return out.distinct()
+
+        // 2. vxTwitter
+        try {
+            val json = getJson("https://api.vxtwitter.com/i/status/$id")
+            if (json != null) {
+                val arr = json.optJSONArray("mediaURLs")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val s = arr.optString(i, "")
+                        if (s.startsWith("http")) out.add(s)
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
+        if (out.isNotEmpty()) return out.distinct()
+
+        // 3. X syndication (official embed endpoint)
+        try {
+            val json = getJson("https://cdn.syndication.twimg.com/tweet-result?id=$id&token=a")
+            if (json != null) {
+                val details = json.optJSONArray("mediaDetails")
+                if (details != null) {
+                    for (i in 0 until details.length()) {
+                        val s = details.optJSONObject(i)?.optString("media_url_https", "") ?: ""
+                        if (s.startsWith("http")) out.add(s)
+                    }
+                }
+                val ents = json.optJSONObject("entities")?.optJSONArray("media")
+                if (ents != null) {
+                    for (i in 0 until ents.length()) {
+                        val s = ents.optJSONObject(i)?.optString("media_url_https", "") ?: ""
+                        if (s.startsWith("http")) out.add(s)
+                    }
+                }
+            }
+        } catch (_: Throwable) {}
+
+        return out.distinct()
+    }
+
+    private fun collect(arr: JSONArray?, out: MutableList<String>) {
+        if (arr == null) return
+        for (i in 0 until arr.length()) {
+            val u = arr.optJSONObject(i)?.optString("url", "") ?: ""
+            if (u.startsWith("http")) out.add(u)
+        }
+    }
+
+    private fun getJson(url: String): JSONObject? {
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent",
+                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val body = resp.body?.string() ?: return null
+            val trimmed = body.trimStart()
+            // Guard: never treat an HTML error page as JSON
+            if (trimmed.isEmpty() || trimmed.startsWith("<")) return null
+            return JSONObject(body)
+        }
+    }
+
+    private fun resolveRedirect(url: String): String? {
+        try {
+            val req = Request.Builder().url(url).head().build()
+            http.newCall(req).execute().use { resp ->
+                return resp.request.url.toString()
+            }
+        } catch (_: Throwable) {
+            return null
+        }
+    }
+
+    private fun hostOf(url: String): String? {
+        return try {
+            java.net.URI(url).host?.lowercase()
+        } catch (_: Throwable) {
+            hostRegex.find(url)?.groupValues?.getOrNull(1)?.lowercase()
+        }
+    }
+}
+'''
+
+def write_resolver():
+    log("\n=== 1. TwitterUrlResolver.kt ===")
+    f = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterUrlResolver.kt"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    existing = f.read_text(encoding="utf-8") if f.exists() else ""
+    if "object TwitterUrlResolver" in existing and "api.fxtwitter.com" in existing:
+        log("  ✓ already present")
+        return
+    f.write_text(RESOLVER_KT, encoding="utf-8")
+    log("  ✓ written")
+
+
+# ============================================================
+# 2. Rewrite TwitterImageUrlInterceptor.kt
+#    (x.com resolution + existing pbs.twimg.com format fix)
 # ============================================================
 
 INTERCEPTOR_KT = r'''package com.example.util
@@ -84,31 +270,46 @@ import okhttp3.Interceptor
 import okhttp3.Response
 
 /**
- * Normalizes pbs.twimg.com media URLs so the CDN's format= query parameter
- * matches the real media extension.
- *
- * pbs.twimg.com returns 404 when the path extension and format= disagree
- * (e.g. /media/<id>.png?format=jpg). Newer X uploads are often PNG or WebP,
- * so hardcoding format=jpg breaks them while older JPEGs keep working.
- *
- * The path extension, when present, wins over any format= query parameter.
- * If there is no extension information at all, the interceptor retries with
- * jpg, then png, then webp, and returns the first response that is not a 404.
+ * 1. x.com / twitter.com status URLs are resolved to direct pbs.twimg.com
+ *    media URLs before the request goes out (otherwise the CDN returns the
+ *    X web-app HTML page, which is not an image).
+ * 2. pbs.twimg.com/media URLs are normalized so format= matches the real
+ *    path extension (X stores newer uploads as PNG/WebP; hardcoding jpg
+ *    returns 404).
  */
 object TwitterImageUrlInterceptor : Interceptor {
 
     private val mediaPathRegex =
         Regex("""^/media/([A-Za-z0-9_-]+)(?:\.([A-Za-z0-9]+))?$""")
     private val legacySuffixRegex = Regex(""":[A-Za-z0-9]+$""")
+    private val tweetHosts = setOf(
+        "x.com", "www.x.com", "mobile.x.com",
+        "twitter.com", "www.twitter.com", "mobile.twitter.com", "t.co"
+    )
 
     override fun intercept(chain: Interceptor.Chain): Response {
         val request = chain.request()
         val url = request.url
 
+        // --- 1. Resolve tweet page URLs to direct media URLs ---
+        if (url.host in tweetHosts) {
+            val candidates = TwitterUrlResolver.resolveToMediaUrls(url.toString())
+            for (mediaUrl in candidates) {
+                val newReq = request.newBuilder().url(mediaUrl).build()
+                val resp = chain.proceed(newReq)
+                val ct = resp.header("Content-Type") ?: ""
+                if (resp.isSuccessful && !ct.startsWith("text/html")) {
+                    return resp
+                }
+                resp.close()
+            }
+            // Resolution failed: fall through with the original request.
+        }
+
+        // --- 2. pbs.twimg.com format normalization ---
         if (!url.host.endsWith("twimg.com")) return chain.proceed(request)
         if (!url.encodedPath.startsWith("/media/")) return chain.proceed(request)
 
-        // Drop legacy ":large" / ":orig" suffix before matching the path.
         val cleanedPath = url.encodedPath.replace(legacySuffixRegex, "")
         val match = mediaPathRegex.matchEntire(cleanedPath)
             ?: return chain.proceed(request)
@@ -128,23 +329,16 @@ object TwitterImageUrlInterceptor : Interceptor {
         val requestedName =
             url.queryParameter("name")?.takeIf { it.isNotEmpty() } ?: "large"
 
-        // The path extension is the real stored format. If it exists, it wins.
         val primaryFormat = pathExt ?: queryFormat ?: "jpg"
-
-        val candidates = mutableListOf<String>()
-        candidates.add(primaryFormat)
+        val candidates = mutableListOf(primaryFormat)
         if (pathExt == null) {
-            // No extension in the path: the format= may be wrong, so allow
-            // the other formats X commonly stores.
             candidates.add("jpg")
             candidates.add("png")
             candidates.add("webp")
         }
-        val uniqueCandidates = candidates.distinct()
 
         var lastResponse: Response? = null
-
-        for (fmt in uniqueCandidates) {
+        for (fmt in candidates.distinct()) {
             val newUrl: HttpUrl = url.newBuilder()
                 .encodedPath("/media/$mediaId")
                 .query(null)
@@ -159,119 +353,137 @@ object TwitterImageUrlInterceptor : Interceptor {
                 lastResponse?.close()
                 return response
             }
-
             lastResponse?.close()
             lastResponse = response
         }
-
-        // All candidates returned 404: return the last response (still open).
         return lastResponse ?: chain.proceed(request)
     }
 }
 '''
 
-def create_twitter_interceptor():
-    log("\n=== Create TwitterImageUrlInterceptor.kt ===")
+def write_interceptor():
+    log("\n=== 2. TwitterImageUrlInterceptor.kt (rewrite) ===")
     f = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterImageUrlInterceptor.kt"
-    if f.exists() and "object TwitterImageUrlInterceptor" in f.read_text(encoding="utf-8"):
-        log("  ✓ already exists")
+    f.parent.mkdir(parents=True, exist_ok=True)
+    existing = f.read_text(encoding="utf-8") if f.exists() else ""
+    if "resolveToMediaUrls" in existing and "text/html" in existing:
+        log("  ✓ already has tweet resolution")
+        return
+    f.write_text(INTERCEPTOR_KT, encoding="utf-8")
+    log("  ✓ written (x.com resolution + pbs.twimg.com format fix)")
+
+
+# ============================================================
+# 3. Ensure NoRefererInterceptor.kt exists
+# ============================================================
+
+NOREFER_KT = r'''package com.example.util
+
+import okhttp3.Interceptor
+
+object NoRefererInterceptor {
+    val instance: Interceptor = Interceptor { chain ->
+        val request = chain.request()
+        val host = request.url.host.lowercase()
+        if (host.endsWith("twimg.com")
+            || host.endsWith("twitter.com")
+            || host.endsWith("x.com")
+            || host.endsWith("fxtwitter.com")
+            || host.endsWith("vxtwitter.com")
+            || host.endsWith("t.co")
+        ) {
+            chain.proceed(request.newBuilder().removeHeader("Referer").build())
+        } else {
+            chain.proceed(request)
+        }
+    }
+}
+'''
+
+def ensure_no_referer():
+    log("\n=== 3. NoRefererInterceptor.kt ===")
+    f = PROJECT_ROOT / "app/src/main/java/com/example/util/NoRefererInterceptor.kt"
+    if f.exists() and "object NoRefererInterceptor" in f.read_text(encoding="utf-8"):
+        log("  ✓ already present")
         return
     f.parent.mkdir(parents=True, exist_ok=True)
-    f.write_text(INTERCEPTOR_KT, encoding="utf-8")
-    log("  ✓ created")
+    f.write_text(NOREFER_KT, encoding="utf-8")
+    log("  ✓ written")
 
 
 # ============================================================
-# 2. Clean up the old private noRefererInterceptor if still present
+# 4. Patch Downloader.kt to resolve tweet URLs before download
 # ============================================================
 
-V1_INTERCEPTOR_RE = re.compile(
-    r"private val noRefererInterceptor = okhttp3\.Interceptor \{ chain ->\n"
-    r"    val req = chain\.request\(\)\n"
-    r"    val host = req\.url\.host\.lowercase\(\)\n"
-    r"    if \(host\.endsWith\(\"twimg\.com\"\) \|\| host\.endsWith\(\"twitter\.com\"\) \|\| host\.endsWith\(\"x\.com\"\)\) \{\n"
-    r"        chain\.proceed\(req\.newBuilder\(\)\.removeHeader\(\"Referer\"\)\.build\(\)\)\n"
-    r"    \} else \{\n"
-    r"        chain\.proceed\(req\)\n"
-    r"    \}\n"
-    r"\}\n\n?"
-)
+def patch_downloader():
+    log("\n=== 4. Downloader.kt — resolve tweet URLs before download ===")
+    f = PROJECT_ROOT / "app/src/main/java/com/example/util/Downloader.kt"
+    if not f.exists():
+        log("  ✗ Downloader.kt not found")
+        return False
 
-def cleanup_v1_interceptor():
-    log("\n=== Clean up old private interceptor (if any) ===")
-    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        orig = text
+    text = f.read_text(encoding="utf-8", errors="ignore")
+    if "TwitterUrlResolver.isTweetUrl" in text:
+        log("  ✓ already patched")
+        return True
 
-        new_text = V1_INTERCEPTOR_RE.sub("", text)
-        new_text = re.sub(r"\s*\.addInterceptor\(noRefererInterceptor\)\s*(?=\n)", "", new_text)
-        new_text = re.sub(r"\bdata\s*\n+\s*(class\s+\w)", r"data \1", new_text)
+    # Anchor from the existing code (same one used by changes.py)
+    old = (
+        "            val videoUrl = pin.videoUrl ?: pin.imageUrl\n"
+        "            if (videoUrl.isBlank()) return false\n"
+    )
+    new = (
+        "            val rawUrl = pin.videoUrl ?: pin.imageUrl\n"
+        "            if (rawUrl.isBlank()) return false\n"
+        "            // Resolve x.com / twitter.com status URLs to direct media URLs\n"
+        "            // so we download image bytes instead of the X HTML page.\n"
+        "            val videoUrl = if (com.example.util.TwitterUrlResolver.isTweetUrl(rawUrl)) {\n"
+        "                val resolved = com.example.util.TwitterUrlResolver.resolveToMediaUrls(\n"
+        "                    rawUrl, preferVideo = pin.isVideo\n"
+        "                )\n"
+        "                if (resolved.isEmpty()) {\n"
+        "                    android.util.Log.w(\"Downloader\", \"Could not resolve tweet media URL: $rawUrl\")\n"
+        "                    return false\n"
+        "                }\n"
+        "                resolved.first()\n"
+        "            } else rawUrl\n"
+    )
 
-        if new_text != orig:
-            p.write_text(new_text, encoding="utf-8")
-            log(f"  ✓ {p.name}: cleaned")
+    if old in text:
+        text = text.replace(old, new, 1)
+        f.write_text(text, encoding="utf-8")
+        log("  ✓ tweet URL resolution added before download")
+        return True
 
+    # Fallback anchor: just `if (videoUrl.isBlank()) return false`
+    alt = "if (videoUrl.isBlank()) return false"
+    if alt in text and "val videoUrl = pin.videoUrl ?: pin.imageUrl" in text:
+        log("  ⚠ using fallback anchor")
+        # Insert resolution after the blank check by replacing the declaration line
+        text = text.replace(
+            "val videoUrl = pin.videoUrl ?: pin.imageUrl",
+            "val rawVideoUrl = pin.videoUrl ?: pin.imageUrl\n"
+            "            val videoUrl = if (com.example.util.TwitterUrlResolver.isTweetUrl(rawVideoUrl)) {\n"
+            "                val resolved = com.example.util.TwitterUrlResolver.resolveToMediaUrls(rawVideoUrl, preferVideo = pin.isVideo)\n"
+            "                if (resolved.isEmpty()) return false\n"
+            "                resolved.first()\n"
+            "            } else rawVideoUrl",
+            1,
+        )
+        f.write_text(text, encoding="utf-8")
+        log("  ✓ tweet URL resolution added (fallback)")
+        return True
 
-# ============================================================
-# 3. Patch every OkHttpClient.Builder()
-# ============================================================
-
-def patch_okhttp_builders():
-    log("\n=== Add TwitterImageUrlInterceptor to OkHttpClient.Builder() ===")
-    patched = 0
-
-    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        if "OkHttpClient.Builder()" not in text:
-            continue
-        if "TwitterImageUrlInterceptor" in text:
-            log(f"  ✓ {p.name}: already patched")
-            continue
-
-        if "NoRefererInterceptor.instance" in text:
-            # Insert URL normalizer BEFORE the Referer interceptor.
-            text = text.replace(
-                ".addInterceptor(com.example.util.NoRefererInterceptor.instance)",
-                ".addInterceptor(com.example.util.TwitterImageUrlInterceptor)\n"
-                "        .addInterceptor(com.example.util.NoRefererInterceptor.instance)",
-                1,
-            )
-        else:
-            # Add both interceptors after the builder.
-            text = re.sub(
-                r"(OkHttpClient\.Builder\(\)\s*\n)",
-                r"\1"
-                r"        .addInterceptor(com.example.util.TwitterImageUrlInterceptor)\n"
-                r"        .addInterceptor(com.example.util.NoRefererInterceptor.instance)\n",
-                text,
-                count=1,
-            )
-            if "TwitterImageUrlInterceptor" not in text:
-                text = re.sub(
-                    r"(OkHttpClient\.Builder\(\))(\s*\.)",
-                    r"\1\n        .addInterceptor(com.example.util.TwitterImageUrlInterceptor)"
-                    r"\n        .addInterceptor(com.example.util.NoRefererInterceptor.instance)\2",
-                    text,
-                    count=1,
-                )
-
-        if "TwitterImageUrlInterceptor" in text:
-            p.write_text(text, encoding="utf-8")
-            patched += 1
-            log(f"  ✓ {p.name}: interceptors added")
-        else:
-            log(f"  ⚠ {p.name}: could not insert interceptors")
-
-    if patched == 0:
-        log("  ⚠ No OkHttpClient.Builder() found to patch")
+    log("  ⚠ Could not find download anchor in Downloader.kt")
+    return False
 
 
 # ============================================================
-# 4. Ensure evictAllForCurrentBoard exists (refresh cache eviction)
+# 5. Ensure ImageCacheManager.evictAllForCurrentBoard()
 # ============================================================
 
 def patch_image_cache_manager():
-    log("\n=== Ensure ImageCacheManager.evictAllForCurrentBoard() ===")
+    log("\n=== 5. ImageCacheManager.evictAllForCurrentBoard() ===")
     icm = next(PROJECT_ROOT.glob("app/src/main/**/ImageCacheManager.kt"), None)
     if icm is None:
         log("  ⚠ ImageCacheManager.kt not found")
@@ -324,27 +536,34 @@ def patch_image_cache_manager():
 
 
 # ============================================================
-# 5. Verify
+# 6. Verify
 # ============================================================
 
 def verify():
     log("\n=== VERIFY ===")
     checks = []
 
-    shared = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterImageUrlInterceptor.kt"
-    checks.append(("TwitterImageUrlInterceptor.kt exists", shared.exists()))
-    if shared.exists():
-        t = shared.read_text(encoding="utf-8")
-        checks.append(("uses path extension before format=", "pathExt ?: queryFormat" in t))
-        checks.append(("retries jpg/png/webp when extensionless",
-                       'add("png")' in t and 'add("webp")' in t))
+    resolver = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterUrlResolver.kt"
+    checks.append(("TwitterUrlResolver.kt exists", resolver.exists()))
+    if resolver.exists():
+        t = resolver.read_text(encoding="utf-8")
+        checks.append(("FxTwitter endpoint present", "api.fxtwitter.com" in t))
+        checks.append(("vxTwitter backup present", "api.vxtwitter.com" in t))
+        checks.append(("syndication backup present", "cdn.syndication.twimg.com" in t))
+        checks.append(("rejects HTML bodies", 'trimmed.startsWith("<")' in t))
 
-    missing = []
-    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        if "OkHttpClient.Builder()" in text and "TwitterImageUrlInterceptor" not in text:
-            missing.append(p.name)
-    checks.append((f"all OkHttp builders have normalizer ({missing or 'none'})", not missing))
+    interceptor = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterImageUrlInterceptor.kt"
+    checks.append(("TwitterImageUrlInterceptor.kt exists", interceptor.exists()))
+    if interceptor.exists():
+        t = interceptor.read_text(encoding="utf-8")
+        checks.append(("interceptor resolves tweet URLs", "resolveToMediaUrls" in t))
+        checks.append(("interceptor rejects text/html", 'text/html' in t))
+
+    dl = PROJECT_ROOT / "app/src/main/java/com/example/util/Downloader.kt"
+    if dl.exists():
+        t = dl.read_text(encoding="utf-8")
+        checks.append(("Downloader resolves tweet URLs",
+                       "TwitterUrlResolver.isTweetUrl" in t))
 
     icm_found = False
     for p in PROJECT_ROOT.glob("app/src/main/**/ImageCacheManager.kt"):
@@ -428,7 +647,8 @@ def setup_git():
     for n in (KEYSTORE_FILE, "debug.keystore"):
         if (PROJECT_ROOT / n).exists(): run(["git", "add", "-f", n], check=False)
     if subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip():
-        run(["git", "commit", "-m", "Fix Twitter images: normalize format= to path extension"])
+        run(["git", "commit", "-m",
+             "Resolve x.com tweet URLs to direct media URLs (FxTwitter/vxTwitter/syndication)"])
 
 
 def gh_user():
@@ -521,15 +741,16 @@ def move_apk(dl):
 
 def main():
     log("=" * 70)
-    log("PinBoard — Fix Twitter image 404s (format vs extension mismatch)")
+    log("PinBoard — Resolve x.com tweet URLs to direct media URLs (no browser)")
     log("=" * 70)
     if not (PROJECT_ROOT / "app/build.gradle.kts").exists(): sys.exit(1)
     for t in ("git", "gh", "keytool"):
         if not tool_available(t): sys.exit(1)
 
-    create_twitter_interceptor()
-    cleanup_v1_interceptor()
-    patch_okhttp_builders()
+    write_resolver()
+    write_interceptor()
+    ensure_no_referer()
+    patch_downloader()
     patch_image_cache_manager()
     verify()
 
