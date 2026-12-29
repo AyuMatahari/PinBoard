@@ -470,14 +470,14 @@ private fun FloatingShareDialog(
                                         Spacer(Modifier.width(6.dp))
                                     }
 Row(verticalAlignment = Alignment.CenterVertically) {
-    if (!(selectedBoardIds.contains(board.id))) {
+    if ((!board.boardUrl.isNullOrBlank() && !board.isCustom && !board.isDefault) && !(selectedBoardIds.contains(board.id))) {
         Box(
             modifier = Modifier
-                .size(8.dp)
+                .size(6.dp)
                 .clip(CircleShape)
                 .background(Color(0xFFE53935))
         )
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.width(4.dp))
     }
     Text(
                                         board.title,

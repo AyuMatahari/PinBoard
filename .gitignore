@@ -27,3 +27,4 @@ _downloads/
 *.keystore
 !debug.keystore
 !release.keystore
+_red_dot_diagnostics.txt

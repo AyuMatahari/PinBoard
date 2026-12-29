@@ -1,15 +1,13 @@
 #!/usr/bin/env python3
 """
-PinBoard Gallery — Share-to window red dot before board name.
+PinBoard Gallery — Share-to window red dot before Pinterest board name.
 
-v2: detects whether the selection state is a collection (multi-select
-SnapshotStateList / List / Set) vs a single value, and emits the correct
-comparison: `board.id in selectedBoards` for collections, `sel == board.id`
-for single selection.
-
-If an earlier run inserted the red dot with the WRONG check (e.g. a list
-compared with `==`), the script removes that block first and re-inserts
-with the correct check.
+v4:
+  - Reads BoardEntity.kt directly to find the Pinterest discriminator
+    (isPinterest / isCustom+isDefault / URL field / type enum / isDefault fallback).
+  - Dot 6dp, gap 4dp (was 8/6).
+  - Removes any prior 8dp patch, re-inserts with correct condition & size.
+  - Fails loudly with a field dump if no discriminator can be inferred.
 """
 import os
 import re
@@ -34,8 +32,8 @@ KEYSTORE_DNAME = "CN=PinBoard Gallery, OU=PinBoard, O=PinBoard, L=Unknown, ST=Un
 KEYSTORE_VALIDITY = "10000"
 
 RED_DOT_COLOR = "0xFFE53935"
-RED_DOT_SIZE = "8"
-RED_DOT_GAP = "6"
+RED_DOT_SIZE = "6"
+RED_DOT_GAP = "4"
 
 WORKFLOW_YAML = """\
 name: Build APK
@@ -108,7 +106,6 @@ def tool_available(name):
 # ============================================================
 
 def skip_string(text, start):
-    """Skip a double-quoted Kotlin string starting at `start` (the quote)."""
     i = start + 1
     while i < len(text):
         if text[i] == "\\":
@@ -189,21 +186,127 @@ REQUIRED_IMPORTS = [
 
 
 # ============================================================
-# Selection-state detection
+# BoardEntity field inspection  ← NEW in v4
+# ============================================================
+
+def read_board_entity_fields():
+    """Locate BoardEntity.kt and return (file, list_of_field_names)."""
+    candidates = [
+        PROJECT_ROOT / "app/src/main/java/com/example/data/local/BoardEntity.kt",
+    ]
+    # Also search anywhere under app/src/main for BoardEntity.kt
+    for p in PROJECT_ROOT.glob("app/src/main/**/BoardEntity.kt"):
+        if p not in candidates:
+            candidates.append(p)
+
+    for f in candidates:
+        if not f.exists():
+            continue
+        text = f.read_text(encoding="utf-8", errors="ignore")
+        # data class BoardEntity( ... )
+        m = re.search(r"data\s+class\s+BoardEntity\s*\(", text)
+        if not m:
+            m = re.search(r"class\s+BoardEntity\s*\(", text)
+        if not m:
+            # fallback: any val/var declarations in the file
+            fields = re.findall(r"(?:val|var)\s+(\w+)\s*:", text)
+            return f, fields
+        open_paren = m.end() - 1
+        depth = 1
+        i = open_paren + 1
+        while i < len(text) and depth > 0:
+            if text[i] == "(":
+                depth += 1
+            elif text[i] == ")":
+                depth -= 1
+            i += 1
+        params = text[open_paren + 1:i - 1]
+        fields = re.findall(r"(?:val|var)\s+(\w+)\s*:", params)
+        return f, fields
+
+    return None, []
+
+
+def pick_pinterest_discriminator(board_ref, fields):
+    """
+    Returns (kotlin_expression, reason) or (None, reason).
+    The expression evaluates true ONLY for Pinterest boards.
+    """
+    fs = set(fields)
+
+    # 1. Explicit isPinterest flag
+    for name in ("isPinterest", "isPinterestBoard", "isPinboard", "isFromPinterest"):
+        if name in fs:
+            return f"{board_ref}.{name}", f"explicit flag '{name}'"
+
+    custom_flags = [n for n in
+                    ("isCustom", "isCustomBoard", "isUserCreated",
+                     "isUserBoard", "isManual", "isLocal")
+                    if n in fs]
+    perm_flags = [n for n in
+                  ("isPermanent", "isDefault", "isBuiltIn", "isBuiltin")
+                  if n in fs]
+
+    # 2. URL field present → Pinterest boards are the ones with a URL
+    url_field = None
+    for name in ("pinterestUrl", "boardUrl", "sourceUrl", "originalUrl", "url", "link"):
+        if name in fs:
+            url_field = name
+            break
+
+    if url_field:
+        parts = [f"!{board_ref}.{url_field}.isNullOrBlank()"]
+        parts += [f"!{board_ref}.{n}" for n in custom_flags + perm_flags]
+        reason = f"URL '{url_field}' non-blank"
+        if custom_flags or perm_flags:
+            reason += f" + exclude {custom_flags + perm_flags}"
+        return " && ".join(parts), reason
+
+    # 3. Custom + permanent flags together
+    if custom_flags and perm_flags:
+        parts = [f"!{board_ref}.{n}" for n in custom_flags + perm_flags]
+        return " && ".join(parts), f"exclude {custom_flags + perm_flags}"
+
+    # 4. Custom flag only
+    if custom_flags:
+        parts = [f"!{board_ref}.{n}" for n in custom_flags]
+        reason = f"exclude {custom_flags}"
+        if perm_flags:
+            parts += [f"!{board_ref}.{n}" for n in perm_flags]
+            reason += f" + {perm_flags}"
+        return " && ".join(parts), reason
+
+    # 5. Type/source enum or string
+    for name in ("type", "source", "category", "boardType", "kind"):
+        if name in fs:
+            return (
+                f'{board_ref}.{name}.toString().contains("pinterest", ignoreCase = true)'
+            ), f"'{name}' contains 'pinterest'"
+
+    # 6. Last resort: isDefault only
+    if perm_flags:
+        parts = [f"!{board_ref}.{n}" for n in perm_flags]
+        return (
+            " && ".join(parts),
+            f"PARTIAL: only {perm_flags} found (custom boards may still get dots)",
+        )
+
+    return None, "no recognisable discriminator field"
+
+
+# ============================================================
+# Selection state detection
 # ============================================================
 
 def _get_access(sel_var, text):
-    """Return `sel_var.value` if the variable is a State<T>, else `sel_var`."""
     if re.search(rf"\b{re.escape(sel_var)}\.value\b", text):
         return f"{sel_var}.value"
-    # Declaration as a State without a delegate
     if re.search(rf"val\s+{re.escape(sel_var)}\s*=\s*remember\s*\{{\s*mutableStateOf\b", text):
         return f"{sel_var}.value"
     return sel_var
 
 
 def _is_collection(sel_var, text):
-    """Return True if `sel_var` holds a list/set (SnapshotStateList, List, Set, ...)."""
     v = re.escape(sel_var)
     patterns = [
         rf"val\s+{v}\s*=\s*remember\s*\{{\s*mutableStateListOf",
@@ -215,7 +318,6 @@ def _is_collection(sel_var, text):
     for p in patterns:
         if re.search(p, text):
             return True
-    # Usage: .add / .remove / .contains / += / -=
     if re.search(rf"\b{v}(?:\.value)?\.(?:add|remove|removeAll|contains)\s*\(", text):
         return True
     if re.search(rf"\b{v}(?:\.value)?\s*[+-]=", text):
@@ -224,7 +326,6 @@ def _is_collection(sel_var, text):
 
 
 def _detect_element(sel_var, board_ref, text):
-    """Return the expression stored in the collection (e.g. `board.id`)."""
     v = re.escape(sel_var)
     for verb in ("add", "remove", "contains"):
         for m in re.finditer(rf"\b{v}(?:\.value)?\.{verb}\s*\(\s*([^)]+?)\s*\)", text):
@@ -235,23 +336,15 @@ def _detect_element(sel_var, board_ref, text):
         expr = m.group(1).strip().split("//")[0].strip()
         if board_ref in expr or expr == board_ref:
             return expr
-    for m in re.finditer(rf"([\w.()]+)\s+!?in\s+{v}(?:\.value)?\b", text):
-        expr = m.group(1).strip()
-        if board_ref in expr or expr == board_ref:
-            return expr
-    # Default: prefer board.id, else the board object itself
     if re.search(rf"\b{re.escape(board_ref)}\.id\b", text):
         return f"{board_ref}.id"
     return board_ref
 
 
 def detect_selection_check(text, sel_var, board_ref, board_expr):
-    """Return the positive "is this board selected" expression."""
     access = _get_access(sel_var, text)
     v = re.escape(sel_var)
 
-    # If the source already has a `X in sel_var` / `sel_var.contains(X)` check,
-    # reuse that exact expression (it will be type-correct).
     for m in re.finditer(rf"([\w.()]+)\s+!?in\s+{v}(?:\.value)?\b", text):
         expr = m.group(1).strip()
         if board_ref in expr or expr == board_ref:
@@ -265,11 +358,10 @@ def detect_selection_check(text, sel_var, board_ref, board_expr):
         elem = _detect_element(sel_var, board_ref, text)
         return f"{elem} in {access}"
 
-    # Single-value selection: reuse the value that's assigned in the toggle handler
     for m in re.finditer(rf"\b{re.escape(sel_var)}(?:\.value)?\s*=\s*([^\n;}}]+)", text):
         before = text[max(0, m.start() - 30):m.start()]
         if re.search(r"\b(?:var|val)\s+$", before):
-            continue  # skip the declaration
+            continue
         expr = m.group(1).strip().split("//")[0].strip()
         if expr in ("null", "false", "true", '""', "''"):
             continue
@@ -281,14 +373,12 @@ def detect_selection_check(text, sel_var, board_ref, board_expr):
             expr = board_ref
         return f"{access} == {expr}"
 
-    # Fallback
     if re.search(rf"\b{re.escape(board_ref)}\.id\b", text):
         return f"{access} == {board_ref}.id"
     return f"{access} == {board_expr}"
 
 
 def find_sel_var(text, board_ref):
-    """Pick the state variable that represents board selection."""
     cands = set()
     for pat in (
         r"var\s+(\w+)\s+by\s+",
@@ -308,14 +398,7 @@ def find_sel_var(text, board_ref):
             score += 8
         if "board" in lc:
             score += 5
-        # Used with the board reference
-        if re.search(rf"\b{re.escape(c)}\b[^\n]*\b{re.escape(board_ref)}\b", text):
-            score += 3
-        # List usage with the board reference
-        if re.search(
-            rf"\b{re.escape(c)}(?:\.value)?\.(?:add|remove|contains)\s*\([^)]*{re.escape(board_ref)}",
-            text,
-        ):
+        if re.search(rf"\b{re.escape(c)}(?:\.value)?\.(?:add|remove|contains)\s*\([^)]*{re.escape(board_ref)}", text):
             score += 25
         if re.search(rf"\b{re.escape(board_ref)}\b[^\n]*\bin\s+{re.escape(c)}\b", text):
             score += 25
@@ -329,7 +412,7 @@ def find_sel_var(text, board_ref):
 
 
 # ============================================================
-# Board-name Text picker
+# Board-name Text picker + red-dot removal
 # ============================================================
 
 BOARD_TEXT_PATTERN = re.compile(
@@ -338,7 +421,6 @@ BOARD_TEXT_PATTERN = re.compile(
 
 
 def pick_board_text_match(text):
-    """Pick the Text(...) call that renders a board name inside a button."""
     all_matches = list(BOARD_TEXT_PATTERN.finditer(text))
     if not all_matches:
         return None
@@ -348,7 +430,7 @@ def pick_board_text_match(text):
     scored = []
     for m in all_matches:
         score = 0
-        context = text[max(0, m.start() - 500):min(len(text), m.end() + 500)]
+        context = text[max(0, m.start() - 800):min(len(text), m.end() + 300)]
         if "clickable" in context:
             score += 10
         if "onClick" in context:
@@ -357,24 +439,19 @@ def pick_board_text_match(text):
             score += 5
         if "board" in m.group(1).lower():
             score += 10
+        if "share_target_board_" in context:
+            score += 20
         scored.append((score, m))
 
     scored.sort(key=lambda x: -x[0])
-    return scored[0][1]
+    return scored[0][1] if scored[0][0] > 0 else all_matches[0]
 
-
-# ============================================================
-# Remove previously-inserted red dot block (for re-patching)
-# ============================================================
 
 def remove_red_dot_block(text):
-    """Strip any previously-inserted red dot wrapper, restoring the inner Text."""
     row_pattern = re.compile(
         r"[ \t]*Row\s*\(\s*verticalAlignment\s*=\s*Alignment\.CenterVertically\s*\)\s*\{"
     )
-
     for m in row_pattern.finditer(text):
-        # Find matching closing brace
         brace_open = text.find("{", m.end() - 1)
         if brace_open < 0:
             continue
@@ -390,14 +467,14 @@ def remove_red_dot_block(text):
             elif c == "}":
                 depth -= 1
             i += 1
-        block_end = i  # position just after the closing }
+        block_end = i
         block = text[m.start():block_end]
 
-        # Only treat this Row as OUR red dot wrapper
-        if RED_DOT_COLOR not in block or "if (!(" not in block:
+        if RED_DOT_COLOR not in block:
+            continue
+        if "CircleShape" not in block or "Box(" not in block:
             continue
 
-        # Find the Text(...) inside
         text_matches = list(BOARD_TEXT_PATTERN.finditer(block))
         if not text_matches:
             continue
@@ -406,10 +483,8 @@ def remove_red_dot_block(text):
         text_close = find_matching_paren(block, text_open)
         inner_text = block[tm.start():text_close + 1]
 
-        # Preserve the Row's original leading indentation
         row_line_start = text.rfind("\n", 0, m.start()) + 1
         row_indent = m.start() - row_line_start
-        # Ensure line 0 of inner_text starts at row_indent
         if not inner_text.startswith(" "):
             inner_text = " " * row_indent + inner_text
 
@@ -435,8 +510,26 @@ def find_board_button_file():
     return None, None
 
 
+def _dump_diagnostics(f, text, board_ref, match_start, fields, entity_file):
+    diag = PROJECT_ROOT / "_red_dot_diagnostics.txt"
+    lo = max(0, match_start - 800)
+    hi = min(len(text), match_start + 400)
+    parts = [
+        f"ShareTarget file: {f}\n",
+        f"BoardEntity file: {entity_file}\n",
+        f"board_ref: {board_ref}\n",
+        f"\n--- BoardEntity fields ---\n{fields}\n",
+        f"\n--- snippet ---\n{text[lo:hi]}\n",
+    ]
+    if entity_file and entity_file.exists():
+        parts.append("\n--- BoardEntity.kt (full) ---\n")
+        parts.append(entity_file.read_text(encoding="utf-8", errors="ignore"))
+    diag.write_text("".join(parts), encoding="utf-8")
+    log(f"  ! diagnostics -> {diag}")
+
+
 def patch_share_target_red_dot():
-    log("\n=== PATCH: Share-to red dot ===")
+    log("\n=== PATCH: Share-to red dot (Pinterest only, 6dp) ===")
 
     f, text = find_board_button_file()
     if f is None:
@@ -444,7 +537,6 @@ def patch_share_target_red_dot():
         sys.exit(1)
     log(f"  · target file: {f.name}")
 
-    # 1. Find board Text
     m = pick_board_text_match(text)
     if m is None:
         log("  ✗ could not find board-name Text")
@@ -453,29 +545,43 @@ def patch_share_target_red_dot():
     board_ref = board_expr.rsplit(".", 1)[0]
     log(f"  · board expression: {board_expr}")
 
-    # 2. Find selection var
     sel_var = find_sel_var(text, board_ref)
     if sel_var is None:
         log("  ✗ could not find selection state variable")
         sys.exit(1)
     log(f"  · selection var: {sel_var}")
 
-    # 3. Compute the *correct* check
     is_selected = detect_selection_check(text, sel_var, board_ref, board_expr)
-    log(f"  · correct check: {is_selected}")
+    log(f"  · selected check: {is_selected}")
 
-    # 4. Idempotency — do nothing if the correct check is already there
-    if RED_DOT_COLOR in text and f"if (!({is_selected}))" in text:
-        log("  ✓ already patched with correct check")
+    # Read BoardEntity fields → pick discriminator
+    entity_file, fields = read_board_entity_fields()
+    log(f"  · BoardEntity file: {entity_file}")
+    log(f"  · BoardEntity fields ({len(fields)}): {fields}")
+    pinterest_check, reason = pick_pinterest_discriminator(board_ref, fields)
+    if pinterest_check is None:
+        log(f"  ✗ no discriminator: {reason}")
+        _dump_diagnostics(f, text, board_ref, m.start(), fields, entity_file)
+        log("  → aborting")
+        sys.exit(1)
+    log(f"  · pinterest check: {pinterest_check}   [{reason}]")
+
+    full_condition = f"({pinterest_check}) && !({is_selected})"
+    log(f"  · final if-condition: if ({full_condition})")
+
+    # Idempotency
+    if RED_DOT_COLOR in text and f"if ({full_condition})" in text \
+            and f".size({RED_DOT_SIZE}.dp)" in text \
+            and f".width({RED_DOT_GAP}.dp)" in text:
+        log("  ✓ already patched with correct condition & size")
         return True
 
-    # 5. If a WRONG patch is present, remove it and re-read
+    # Remove any older patch
     if RED_DOT_COLOR in text:
-        log("  · removing previous incorrect patch")
+        log("  · removing previous patch")
         text = remove_red_dot_block(text)
         f.write_text(text, encoding="utf-8")
         text = f.read_text(encoding="utf-8")
-        # Re-find the Text after removal (its offset may have shifted)
         m = pick_board_text_match(text)
         if m is None:
             log("  ✗ lost board-name Text after removal")
@@ -483,9 +589,10 @@ def patch_share_target_red_dot():
         board_expr = m.group(1)
         board_ref = board_expr.rsplit(".", 1)[0]
         is_selected = detect_selection_check(text, sel_var, board_ref, board_expr)
-        log(f"  · recomputed check: {is_selected}")
+        full_condition = f"({pinterest_check}) && !({is_selected})"
+        log(f"  · recomputed if-condition: if ({full_condition})")
 
-    # 6. Insert the red dot row
+    # Insert
     text_open = m.start() + text[m.start():].find("(")
     text_close = find_matching_paren(text, text_open)
     original_text = text[m.start():text_close + 1]
@@ -495,7 +602,7 @@ def patch_share_target_red_dot():
 
     replacement = (
         f"Row(verticalAlignment = Alignment.CenterVertically) {{\n"
-        f"{indent}    if (!({is_selected})) {{\n"
+        f"{indent}    if ({full_condition}) {{\n"
         f"{indent}        Box(\n"
         f"{indent}            modifier = Modifier\n"
         f"{indent}                .size({RED_DOT_SIZE}.dp)\n"
@@ -511,7 +618,7 @@ def patch_share_target_red_dot():
     new_text = text[:m.start()] + replacement + text[text_close + 1:]
     new_text = add_missing_imports(new_text, REQUIRED_IMPORTS)
     f.write_text(new_text, encoding="utf-8")
-    log(f"  ✓ {f.name}: red dot inserted")
+    log(f"  ✓ {f.name}: red dot inserted (6dp, Pinterest only)")
     return True
 
 
@@ -550,7 +657,6 @@ def verify_all():
         log("  ✗ no target file found")
         sys.exit(1)
 
-    # Find board Text and selection var to recompute the check
     m = pick_board_text_match(text)
     if m is None:
         log("  ✗ board Text missing after patch")
@@ -558,22 +664,29 @@ def verify_all():
     board_expr = m.group(1)
     board_ref = board_expr.rsplit(".", 1)[0]
     sel_var = find_sel_var(text, board_ref)
+    is_selected = detect_selection_check(text, sel_var, board_ref, board_expr) if sel_var else None
 
-    expected = detect_selection_check(text, sel_var, board_ref, board_expr) if sel_var else None
+    entity_file, fields = read_board_entity_fields()
+    pinterest_check, _ = pick_pinterest_discriminator(board_ref, fields)
+    expected_cond = f"({pinterest_check}) && !({is_selected})" if pinterest_check else None
 
     checks.append((f"{f.name}: red dot color present", RED_DOT_COLOR in text))
     checks.append((f"{f.name}: Row wrapper present",
                    "Row(verticalAlignment = Alignment.CenterVertically)" in text))
-    if expected:
-        checks.append((f"{f.name}: check '{expected}' present",
-                       f"if (!({expected}))" in text))
+    checks.append((f"{f.name}: dot size {RED_DOT_SIZE}dp",
+                   f".size({RED_DOT_SIZE}.dp)" in text))
+    checks.append((f"{f.name}: gap {RED_DOT_GAP}dp",
+                   f".width({RED_DOT_GAP}.dp)" in text))
+    if expected_cond:
+        checks.append((f"{f.name}: expected if-condition present",
+                       f"if ({expected_cond})" in text))
+    checks.append((f"{f.name}: no 8dp dot remains",
+                   ".size(8.dp)" not in text or RED_DOT_COLOR not in text))
 
-    # No list-vs-string comparison (the original bug)
     if sel_var and _is_collection(sel_var, text):
         bad = re.search(rf"\b{re.escape(sel_var)}\s*==", text)
         checks.append((f"{f.name}: no list == comparison", bad is None))
 
-    # Balance check on cleaned source
     s = strip_comments_and_strings(text)
     po, pc = s.count("("), s.count(")")
     bo, bc = s.count("{"), s.count("}")
@@ -593,7 +706,7 @@ def verify_all():
 
 
 # ============================================================
-# Build pipeline (unchanged from previous version)
+# Build pipeline (identical to v3)
 # ============================================================
 
 def read_app_version():
@@ -619,7 +732,6 @@ def ensure_release_keystore():
             return
         log("  ✗ keystore exists but alias/password mismatch")
         sys.exit(1)
-
     log("  generating...")
     r = subprocess.run(
         ["keytool", "-genkeypair", "-v", "-keystore", str(ks),
@@ -755,12 +867,12 @@ def setup_git():
     if not subprocess.run(["git", "config", "--global", "user.email"],
                           capture_output=True, text=True).stdout.strip():
         run(["git", "config", "--global", "user.email", "pinboard@build.local"])
-
     gi = PROJECT_ROOT / ".gitignore"
     req = [
         "build/", "*/build/", ".gradle/", "local.properties", "*.iml",
         ".idea/", ".cxx/", ".DS_Store", ".kotlin/", ".env", "_downloads/",
         "*.jks", "*.keystore", "!debug.keystore", "!release.keystore",
+        "_red_dot_diagnostics.txt",
     ]
     ex = gi.read_text(encoding="utf-8").splitlines() if gi.exists() else []
     merged = list(ex)
@@ -768,7 +880,6 @@ def setup_git():
         if l not in merged:
             merged.append(l)
     gi.write_text("\n".join(merged) + "\n", encoding="utf-8")
-
     run(["git", "add", "-A"])
     for n in (KEYSTORE_FILE, "debug.keystore"):
         if (PROJECT_ROOT / n).exists():
@@ -777,7 +888,7 @@ def setup_git():
                             capture_output=True, text=True).stdout.strip()
     if status:
         run(["git", "commit", "-m",
-             "Fix share-to red dot: use `in` for SnapshotStateList selection"])
+             "Share-to: Pinterest-only red dot 6dp (BoardEntity field inspection)"])
 
 
 def verify_keystore_tracked():
@@ -834,7 +945,6 @@ def trigger_and_download(repo_full):
     else:
         log("  ✗ could not trigger workflow")
         sys.exit(1)
-
     time.sleep(10)
     run_id = None
     for _ in range(20):
@@ -855,7 +965,6 @@ def trigger_and_download(repo_full):
     if run_id is None:
         log("  ✗ could not find run")
         sys.exit(1)
-
     while True:
         r = subprocess.run(
             ["gh", "run", "view", str(run_id), "--repo", repo_full,
@@ -881,7 +990,6 @@ def trigger_and_download(repo_full):
                 sys.exit(1)
             break
         time.sleep(20)
-
     dl = PROJECT_ROOT / "_downloads"
     if dl.exists():
         shutil.rmtree(dl)
@@ -903,19 +1011,16 @@ def move_apk(dl):
     apk = apks[0]
     vn, vc = read_app_version()
     log(f"  App: {vn} ({vc})")
-
     tf = PROJECT_ROOT / "Apk Directory.txt"
     if tf.exists():
         target = Path(tf.read_text(encoding="utf-8").strip())
     else:
         target = Path.home() / "Downloads"
-
     target.mkdir(parents=True, exist_ok=True)
     dest = target / f"{APP_NAME}-v{vn}-{vc}{apk.suffix}"
     if dest.exists():
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         dest = target / f"{APP_NAME}-v{vn}-{vc}_{ts}{apk.suffix}"
-
     shutil.copy2(apk, dest)
     log(f"  ✓ {dest}")
     return dest
@@ -1008,7 +1113,7 @@ def device_install(apk):
 
 def main():
     log("=" * 70)
-    log("PinBoard — Share-to window red dot (v2: handles SnapshotStateList)")
+    log("PinBoard — Share-to red dot: Pinterest only, 6dp (v4)")
     log("=" * 70)
 
     if not (PROJECT_ROOT / "app/build.gradle.kts").exists():
@@ -1020,11 +1125,9 @@ def main():
             log(f"✗ Required tool missing: {t}")
             sys.exit(1)
 
-    # 1. Patch source (removes wrong patch + re-inserts with correct check)
     patch_share_target_red_dot()
     verify_all()
 
-    # 2. Build prep
     ensure_release_keystore()
     patch_build_gradle_keystore()
     ensure_gradle_wrapper()
@@ -1032,11 +1135,8 @@ def main():
     setup_git()
     verify_keystore_tracked()
 
-    # 3. GitHub build + download
     repo = ensure_github_repo()
     dl = trigger_and_download(repo)
-
-    # 4. Move + verify + install
     apk = move_apk(dl)
     verify_apk(apk)
     device_install(apk)
