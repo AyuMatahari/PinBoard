@@ -51,7 +51,12 @@ object ImageCacheManager {
     fun applyImageLoader(context: Context, maxMb: Int = getMaxDiskCacheMb(context)) {
         _savedContext = context.applicationContext
         val cacheDirectory = context.cacheDir.resolve("image_cache")
-        val imageLoader = ImageLoader.Builder(context)
+        val imageLoader = ImageLoader.Builder(context).okHttpClient {
+                okhttp3.OkHttpClient.Builder()
+                    .addInterceptor(com.example.util.TwitterImageUrlInterceptor)
+                    .addInterceptor(com.example.util.NoRefererInterceptor.instance)
+                    .build()
+            }
             .components {
                 try {
                     if (android.os.Build.VERSION.SDK_INT >= 28) {
