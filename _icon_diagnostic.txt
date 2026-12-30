@@ -1,0 +1,74 @@
+=== Unavailable icon diagnostic ===
+
+
+--- CrashReportActivity.kt ---
+[line 157] Icon: Icons.Default.Warning
+             .background(PinterestRed.copy(alpha = 0.15f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Warning,
+                        contentDescription = "Error",
+                        tint = PinterestRed,
+
+[line 125] val errorLine = lines.firstOrNull { it.startsWith("Exception:") }?.removePrefix("Exception:")?.trim()
+
+--- PinBoardGalleryScreen.kt ---
+[line 1314] Icon: Icons.Default.Warning
+terVertically,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "Crash report",
+                            tint 
+
+[line 152] val imageRefreshCounters by viewModel.imageRefreshCounters.collectAsStateWithLifecycle()
+[line 157] val isLoading by viewModel.isLoading.collectAsStateWithLifecycle()
+[line 159] val loadingProgress by viewModel.loadingProgress.collectAsStateWithLifecycle()
+[line 160] val downloadProgress by viewModel.downloadProgress.collectAsStateWithLifecycle()
+[line 185] var isAddManualImagesDialogOpen by remember { mutableStateOf(false) }
+
+--- PinCard.kt ---
+[line 270] Icon: Icons.Default.BrokenImage
+nterVertically,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.BrokenImage,
+                            contentDescription = "Broken link",
+                            tint =
+
+[line 76] var videoThumbFailed by remember(pin.id) { mutableStateOf(false) }
+
+--- DeleteConfirmationDialog.kt ---
+[line 41] Icon: Icons.Default.Warning
+() -> Unit,
+    onConfirmDeleteFromAll: () -> Unit
+) {
+    if (!isOpen) return
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Default.Warning,
+                contentDescription = null,
+                tint = PinterestRed,
+                mo
+
+
+--- EditCustomBoardDialog.kt ---
+[line 76] Icon: Icons.Default.Warning
+(false) }
+
+    if (showDeleteConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Default.Warning,
+                    contentDescription = null,
+                    tint = PinterestRed,
+          
+

@@ -28,7 +28,8 @@ object TwitterImageUrlInterceptor : Interceptor {
 
         // --- 1. Resolve tweet page URLs to direct media URLs ---
         if (url.host in tweetHosts) {
-            val candidates = TwitterUrlResolver.resolveToMediaUrls(url.toString())
+            val preferOrig = request.header("X-PinBoard-Quality") == "orig"
+            val candidates = TwitterUrlResolver.resolveToMediaUrls(url.toString(), preferOrig = preferOrig)
             for (mediaUrl in candidates) {
                 val newReq = request.newBuilder().url(mediaUrl).build()
                 val resp = chain.proceed(newReq)

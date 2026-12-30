@@ -1,0 +1,81 @@
+=== PinCard.kt lines 211-290 ===
+211:                         )
+212:                     }
+213:                 }
+214:             } else {
+215:                 if (isFavorite) {
+216:                     Box(
+217:                         modifier = Modifier
+218:                             .align(Alignment.TopEnd)
+219:                             .padding(6.dp)
+220:                             .size(28.dp)
+221:                             .clip(CircleShape)
+222:                             .background(PinterestRed)
+223:                             .border(width = 1.5.dp, color = Color.White, shape = CircleShape)
+224:                             .testTag("pin_favorite_badge_${pin.id}"),
+225:                         contentAlignment = Alignment.Center
+226:                     ) {
+227:                         Icon(
+228:                             imageVector = Icons.Default.Favorite,
+229:                             contentDescription = "Favorited",
+230:                             tint = Color.White,
+231:                             modifier = Modifier.size(15.dp)
+232:                         )
+233:                     }
+234:                 }
+235:                 if (isNew) {
+236:                     Surface(
+237:                         color = PinterestRed,
+238:                         shape = RoundedCornerShape(6.dp),
+239:                         shadowElevation = 3.dp,
+240:                         modifier = Modifier
+241:                             .padding(8.dp)
+242:                             .align(Alignment.TopStart)
+243:                             .testTag("pin_new_badge_${pin.id}")
+244:                     ) {
+245:                         Text(
+246:                             text = "NEW",
+247:                             color = Color.White,
+248:                             fontWeight = FontWeight.ExtraBold,
+249:                             fontSize = 9.sp,
+250:                             letterSpacing = 0.6.sp,
+251:                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+252:                         )
+253:                     }
+254:                 }
+255:             }
+256: 
+257:             if (pin.isBrokenOrUnreachable) {
+258:                 Surface(
+259:                     color = Color.Black.copy(alpha = 0.7f),
+260:                     shape = RoundedCornerShape(6.dp),
+261:                     modifier = Modifier
+262:                         .align(Alignment.BottomStart)
+263:                         .padding(6.dp)
+264:                 ) {
+265:                     Row(
+266:                         verticalAlignment = Alignment.CenterVertically,
+267:                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+268:                     ) {
+269:                         Icon(
+270:                             imageVector = Icons.Default.BrokenImage,
+271:                             contentDescription = "Broken link",
+272:                             tint = Color(0xFFFFB4AB),
+273:                             modifier = Modifier.size(12.dp)
+274:                         )
+275:                         Spacer(modifier = Modifier.width(4.dp))
+276:                         Text(
+277:                             text = "Unavailable",
+278:                             color = Color(0xFFFFB4AB),
+279:                             fontSize = 9.sp,
+280:                             fontWeight = FontWeight.Bold
+281:                         )
+282:                     }
+283:                 }
+284:             }
+285:         }
+286: 
+287:         if (!hideTitleAndAuthor && columnCount <= 3 && pin.title.isNotBlank()) {
+288:             Spacer(modifier = Modifier.height(6.dp))
+289:             Text(
+290:                 text = pin.title,

@@ -69,6 +69,7 @@ object Downloader {
                 try {
                     val request = Request.Builder()
                         .url(url)
+                .header("X-PinBoard-Quality", "orig")
                         .header("User-Agent", "Mozilla/5.0 (Android; Mobile; rv:109.0)")
                         .build()
                     val response = client.newCall(request).execute()

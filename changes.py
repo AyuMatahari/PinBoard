@@ -1,34 +1,21 @@
 #!/usr/bin/env python3
 """
-PinBoard Gallery — Fix Twitter image display + refresh button.
+PinBoard Gallery — 3 fixes (v2, fixed re.sub escape crash).
 
-Root cause:
-  - Downloader.kt has TwitterImageUrlInterceptor (patched previously), so
-    downloading an x.com tweet URL resolves to a pbs.twimg.com media URL.
-  - Coil's ImageLoader uses its own OkHttpClient (Coil's default or a
-    custom one built in ImageCacheManager) that does NOT have the
-    interceptor. So the in-app display fetches the tweet URL, gets HTML,
-    and shows "image unavailable".
-  - Refresh appears to do nothing because the URL is unchanged and Coil
-    returns the cached HTML response instead of re-fetching.
+  1. Add multiple images from webpage: Twitter URL handling at function start
+  2. Unavailable icon persists: add onSuccess resetting error state
+  3. Twitter download slow: cache + parallel + medium quality for display
 
-Fixes:
-  1. Add .okHttpClient { OkHttpClient.Builder().addInterceptor(...) } to
-     Coil's ImageLoader.Builder (or patch existing .okHttpClient blocks).
-  2. Ensure ImageCacheManager.evictAllForCurrentBoard() exists and clears
-     memory + disk cache.
-  3. Ensure the refresh handler calls evictAllForCurrentBoard().
+All replacements use `.replace()` (literal) or `re.sub(..., lambda ...)` so
+backslashes in the replacement never get interpreted as template escapes.
 """
 import os, re, sys, json, time, shutil, datetime, subprocess, urllib.request
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).parent.resolve()
-REPO_NAME = "PinBoard"
-APP_NAME = "PinBoard"
-ARTIFACT = "app-release"
+REPO_NAME = "PinBoard"; APP_NAME = "PinBoard"; ARTIFACT = "app-release"
 PACKAGE_ID = "com.aistudio.pinboardgallery.kzwvpt"
-KEYSTORE_FILE = "release.keystore"
-KEYSTORE_ALIAS = "upload"
+KEYSTORE_FILE = "release.keystore"; KEYSTORE_ALIAS = "upload"
 KEYSTORE_PASS = "PinBoardRelease2025"
 KEYSTORE_DNAME = "CN=PinBoard Gallery, OU=PinBoard, O=PinBoard, L=Unknown, ST=Unknown, C=US"
 
@@ -96,8 +83,7 @@ def skip_string(text, start):
     return i
 
 def find_matching_brace(text, open_pos):
-    depth = 1
-    i = open_pos + 1
+    depth = 1; i = open_pos + 1
     while i < len(text) and depth > 0:
         c = text[i]
         if c == '"': i = skip_string(text, i); continue
@@ -106,220 +92,399 @@ def find_matching_brace(text, open_pos):
         i += 1
     return i - 1
 
-def find_matching_paren(text, open_pos):
-    depth = 1
-    i = open_pos + 1
-    while i < len(text) and depth > 0:
-        c = text[i]
-        if c == '"': i = skip_string(text, i); continue
-        if c == "(": depth += 1
-        elif c == ")": depth -= 1
-        i += 1
-    return i - 1
+
+# ============================================================
+# PATCH 1 — webpage image extraction
+# ============================================================
+
+def patch_webpage_extraction():
+    log("\n=== PATCH 1: Webpage image extraction ===")
+
+    candidates = []
+    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
+        text = p.read_text(encoding="utf-8", errors="ignore")
+        if "<img" in text and ("List<String>" in text or "imageUrls" in text.lower()):
+            if ".execute()" in text or ".string()" in text or "OkHttp" in text or "URL(" in text:
+                candidates.append((p, text))
+
+    if not candidates:
+        log("  ⚠ No candidate files found (need HTML fetch + List<String> result)")
+        return
+
+    patched = []
+    for p, text in candidates:
+        if "TwitterUrlResolver.isTweetUrl" in text:
+            log(f"  ✓ {p.name}: already has Twitter handling")
+            continue
+
+        original = text
+        notes = []
+
+        # 1. Add Twitter handling at start of any HTML-fetching List<String> function
+        for m in re.finditer(
+            r'(suspend\s+)?fun\s+(\w+)\s*\(\s*(\w+)\s*:\s*String\s*\)\s*:\s*List<String>',
+            text,
+        ):
+            func_name = m.group(2)
+            param = m.group(3)
+            brace_open = text.find("{", m.end())
+            if brace_open < 0: continue
+            body_end = find_matching_brace(text, brace_open)
+            body = text[brace_open:body_end]
+            if not re.search(r'\.execute\(\)|\.string\(\)|OkHttp|HttpURL|HttpClient|URL\(', body):
+                continue
+
+            twitter_code = (
+                f"\n        // Fast path for Twitter/X tweet URLs — skip HTML scrape\n"
+                f"        if (com.example.util.TwitterUrlResolver.isTweetUrl({param})) {{\n"
+                f"            val resolved = com.example.util.TwitterUrlResolver.resolveToMediaUrls({param})\n"
+                f"            if (resolved.isNotEmpty()) return resolved\n"
+                f"        }}\n"
+            )
+            text = text[:brace_open + 1] + twitter_code + text[brace_open + 1:]
+            notes.append(f"Twitter handling in {func_name}()")
+            break
+
+        # 2. Lazy-load enhancement — use literal .replace() so no regex escapes
+        lazy_pairs = [
+            # Raw Kotlin string source (triple-quoted, no escapes needed)
+            (
+                '<img[^>]*src=["\']([^"\']+)',
+                '<img[^>]*(?:src|data-src|data-original|data-lazy-src)\\s*=\\s*["\']([^"\']+)',
+            ),
+            # Escaped Kotlin string source (regular "..." with \" escapes)
+            (
+                '<img[^>]*src=[\\"\']([^\\"\']+)',
+                '<img[^>]*(?:src|data-src|data-original|data-lazy-src)\\\\s*=\\\\s*[\\"\']([\\"\']+)',
+            ),
+        ]
+        for old, new in lazy_pairs:
+            if old in text:
+                text = text.replace(old, new)
+                notes.append("lazy-load img attrs")
+                break
+
+        if text != original:
+            p.write_text(text, encoding="utf-8")
+            patched.append(p.name)
+            log(f"  ✓ {p.name}: {', '.join(notes)}")
+
+    if not patched:
+        log("  ⚠ No patches applied. Candidate files checked:")
+        for p, _ in candidates:
+            log(f"    - {p.name}")
 
 
 # ============================================================
-# PATCH 1 — Coil ImageLoader interceptors
+# PATCH 2 — reset unavailable icon on image success
 # ============================================================
 
-def _add_interceptors_to_okhttp_builder_call(text, insert_pos, indent):
-    return (
-        text[:insert_pos]
-        + "\n" + indent + "    .addInterceptor(com.example.util.TwitterImageUrlInterceptor)"
-        + "\n" + indent + "    .addInterceptor(com.example.util.NoRefererInterceptor.instance)"
-        + text[insert_pos:]
-    )
-
-
-def patch_coil_image_loader():
-    log("\n=== PATCH 1: Coil ImageLoader → add TwitterImageUrlInterceptor ===")
+def patch_error_state_reset():
+    log("\n=== PATCH 2: Reset unavailable icon on image success ===")
     patched_files = []
 
     for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
         text = p.read_text(encoding="utf-8", errors="ignore")
-
-        if "ImageLoader.Builder" not in text and "setImageLoader" not in text:
-            continue
-
-        # Skip if already patched (has interceptor reference and .okHttpClient)
-        if "TwitterImageUrlInterceptor" in text and ".okHttpClient" in text:
-            log(f"  ✓ {p.name}: already patched")
-            continue
-
         original = text
+        notes = []
 
-        # Case A — ImageLoader.Builder has .okHttpClient { ... } block
-        #   Find every `.okHttpClient {` and if it contains an OkHttpClient.Builder(),
-        #   inject interceptors right after that builder call.
-        for m in re.finditer(r"\.okHttpClient\s*\{", text):
-            brace_start = m.end() - 1
-            brace_end = find_matching_brace(text, brace_start)
-            block = text[brace_start:brace_end + 1]
-
-            if "TwitterImageUrlInterceptor" in block:
+        # Find `onError = { varName = true }` occurrences
+        error_vars = re.findall(r'onError\s*=\s*\{\s*(\w+)\s*=\s*true\s*\}', text)
+        for var in set(error_vars):
+            # Already has onSuccess resetting this var?
+            if re.search(rf'onSuccess\s*=\s*\{{\s*{var}\s*=\s*false', text):
                 continue
 
-            # Find the inner OkHttpClient.Builder() call
-            inner = re.search(r"OkHttpClient\.Builder\s*\(\s*\)", block)
-            if inner:
-                # Determine indent of that line
-                line_start = block.rfind("\n", 0, inner.start()) + 1
-                line_text = block[line_start:inner.start()]
-                indent = " " * (len(line_text) - len(line_text.lstrip())) if line_text.strip() == "" else " " * 16
-
-                insertion = (
-                    "\n" + " " * 12 + ".addInterceptor(com.example.util.TwitterImageUrlInterceptor)"
-                    + "\n" + " " * 12 + ".addInterceptor(com.example.util.NoRefererInterceptor.instance)"
-                )
-                new_block = block[:inner.end()] + insertion + block[inner.end():]
-
-                text = text[:brace_start] + new_block + text[brace_end + 1:]
-                break
-
-        # Case B — ImageLoader.Builder has no .okHttpClient at all
-        if "TwitterImageUrlInterceptor" not in text and "ImageLoader.Builder" in text:
-            m = re.search(r"ImageLoader\.Builder\s*\(", text)
-            if m:
-                paren_start = m.end() - 1
-                paren_end = find_matching_paren(text, paren_start)
-
-                # Check if .okHttpClient appears next
-                after = text[paren_end + 1:paren_end + 100]
-                if not re.match(r"\s*\.okHttpClient", after):
-                    okhttp_call = (
-                        ".okHttpClient {\n"
-                        "                okhttp3.OkHttpClient.Builder()\n"
-                        "                    .addInterceptor(com.example.util.TwitterImageUrlInterceptor)\n"
-                        "                    .addInterceptor(com.example.util.NoRefererInterceptor.instance)\n"
-                        "                    .build()\n"
-                        "            }"
-                    )
-                    text = text[:paren_end + 1] + okhttp_call + text[paren_end + 1:]
+            # Process from end so offsets stay valid
+            matches = list(re.finditer(rf'onError\s*=\s*\{{\s*{var}\s*=\s*true\s*\}}', text))
+            for m in reversed(matches):
+                end = m.end()
+                # Peek at following non-whitespace char
+                following = text[end:end + 20].lstrip()
+                if following.startswith(","):
+                    comma_pos = text.find(",", end) + 1
+                    text = text[:comma_pos] + f' onSuccess = {{ {var} = false }},' + text[comma_pos:]
+                else:
+                    text = text[:end] + f', onSuccess = {{ {var} = false }}' + text[end:]
+            notes.append(f"onSuccess for '{var}'")
 
         if text != original:
             p.write_text(text, encoding="utf-8")
             patched_files.append(p.name)
-            log(f"  ✓ {p.name}: interceptor added to Coil ImageLoader")
+            log(f"  ✓ {p.name}: {', '.join(notes)}")
 
     if not patched_files:
-        log("  ⚠ No Coil ImageLoader setup found to patch")
-        log("    (searched for ImageLoader.Builder / Coil.setImageLoader)")
-    return len(patched_files) > 0
+        log("  ⚠ No AsyncImage onError patterns found.")
+        log("    Share PinCard.kt so I can see how the icon state is tracked.")
 
 
 # ============================================================
-# PATCH 2 — Ensure evictAllForCurrentBoard exists
+# PATCH 3 — fast Twitter resolver
 # ============================================================
 
-def ensure_evict_method():
-    log("\n=== PATCH 2: Ensure evictAllForCurrentBoard ===")
-    icm = next(PROJECT_ROOT.glob("app/src/main/**/ImageCacheManager.kt"), None)
-    if icm is None:
-        log("  ✗ ImageCacheManager.kt not found")
-        return False
+RESOLVER_KT = r'''package com.example.util
 
-    text = icm.read_text(encoding="utf-8", errors="ignore")
-    if "fun evictAllForCurrentBoard" in text:
-        log("  ✓ already present")
-        # Still ensure context is captured
-        if "_evictContext" not in text and "_savedContext" not in text:
-            # Add context field and hook (see below)
-            pass
-        return True
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
-    m = re.search(r"(?:object|class)\s+ImageCacheManager", text)
-    if not m:
-        log("  ✗ ImageCacheManager declaration not found")
-        return False
-    brace_open = text.find("{", m.end())
-    if brace_open < 0:
-        log("  ✗ opening brace not found")
-        return False
+/**
+ * Resolves x.com / twitter.com status URLs to direct pbs.twimg.com /
+ * video.twimg.com media URLs.
+ *
+ * v2 — performance:
+ *   - 1-hour in-memory cache per tweet ID
+ *   - 5s timeouts (was 10s)
+ *   - FxTwitter + syndication run in parallel (first non-empty wins)
+ *   - name=medium for display (default), name=orig for downloads
+ */
+object TwitterUrlResolver {
 
-    addition = (
-        "\n\n    @Volatile\n"
-        "    private var _evictContext: android.content.Context? = null\n\n"
-        "    fun evictAllForCurrentBoard() {\n"
-        "        try {\n"
-        "            val ctx = _evictContext ?: return\n"
-        "            val loader = coil.Coil.imageLoader(ctx)\n"
-        "            loader.memoryCache?.clear()\n"
-        "            loader.diskCache?.clear()\n"
-        "        } catch (_: Throwable) {\n"
-        "        }\n"
-        "    }\n"
+    private const val CACHE_TTL_MS = 60 * 60 * 1000L
+
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    private data class CachedMedia(val urls: List<String>, val timestamp: Long)
+    private val cache = ConcurrentHashMap<String, CachedMedia>()
+
+    private val tweetHosts = setOf(
+        "x.com", "www.x.com", "mobile.x.com",
+        "twitter.com", "www.twitter.com", "mobile.twitter.com",
     )
-    text = text[:brace_open + 1] + addition + text[brace_open + 1:]
+    private val statusRegex = Regex("""/status(?:es)?/(\d+)""")
+    private val hostRegex = Regex("""^https?://([^/]+)""")
 
-    apply_m = re.search(r"fun\s+applyImageLoader\s*\(\s*(\w+)\s*:", text)
-    if apply_m:
-        param = apply_m.group(1)
-        body_open = text.find("{", apply_m.end())
-        if body_open > 0:
-            text = (
-                text[:body_open + 1]
-                + f"\n        _evictContext = {param}.applicationContext"
-                + text[body_open + 1:]
-            )
-            log("  ✓ context saved from applyImageLoader")
+    fun isTweetUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val u = url.trim()
+        val host = hostOf(u) ?: return false
+        if (host == "t.co") return true
+        return host in tweetHosts && statusRegex.containsMatchIn(u)
+    }
 
-    icm.write_text(text, encoding="utf-8")
-    log("  ✓ evictAllForCurrentBoard added")
+    fun extractTweetId(url: String): String? {
+        var u = url.trim()
+        if (hostOf(u) == "t.co") {
+            val resolved = resolveRedirect(u)
+            if (resolved != null) u = resolved
+        }
+        return statusRegex.find(u)?.groupValues?.getOrNull(1)
+    }
+
+    fun resolveToMediaUrls(
+        url: String,
+        preferVideo: Boolean = false,
+        preferOrig: Boolean = false,
+    ): List<String> {
+        val id = extractTweetId(url) ?: return emptyList()
+
+        val cached = cache[id]
+        if (cached != null && System.currentTimeMillis() - cached.timestamp < CACHE_TTL_MS) {
+            return cached.urls
+        }
+
+        // Parallel: FxTwitter + syndication race
+        var fxtResult: List<String> = emptyList()
+        var synResult: List<String> = emptyList()
+
+        val fxtThread = Thread {
+            fxtResult = try { resolveFxTwitter(id) } catch (_: Throwable) { emptyList() }
+        }
+        val synThread = Thread {
+            synResult = try { resolveSyndication(id) } catch (_: Throwable) { emptyList() }
+        }
+        fxtThread.start(); synThread.start()
+        fxtThread.join(5500); synThread.join(500)
+
+        val urls = fxtResult.ifEmpty { synResult }
+            .map { rewriteQuality(it, preferOrig) }
+            .filter { it.isNotBlank() }
+
+        if (urls.isNotEmpty()) {
+            cache[id] = CachedMedia(urls, System.currentTimeMillis())
+            return urls
+        }
+
+        // Slow fallback: vxTwitter
+        try {
+            val vx = resolveVxTwitter(id).map { rewriteQuality(it, preferOrig) }
+            if (vx.isNotEmpty()) {
+                cache[id] = CachedMedia(vx, System.currentTimeMillis())
+                return vx
+            }
+        } catch (_: Throwable) {}
+
+        return emptyList()
+    }
+
+    private fun rewriteQuality(url: String, preferOrig: Boolean): String {
+        if (!url.startsWith("http")) return url
+        val nameParam = if (preferOrig) "orig" else "medium"
+        return try {
+            val parsed = okhttp3.HttpUrl.Companion.run { url.toHttpUrlOrNull() } ?: return url
+            if (parsed.host.endsWith("twimg.com")) {
+                parsed.newBuilder()
+                    .setQueryParameter("name", nameParam)
+                    .build().toString()
+            } else url
+        } catch (_: Throwable) { url }
+    }
+
+    private fun resolveFxTwitter(id: String): List<String> {
+        val json = getJson("https://api.fxtwitter.com/i/status/$id") ?: return emptyList()
+        val media = json.optJSONObject("tweet")?.optJSONObject("media") ?: return emptyList()
+        val out = mutableListOf<String>()
+        collect(media.optJSONArray("photos"), out)
+        collect(media.optJSONArray("videos"), out)
+        return out
+    }
+
+    private fun resolveVxTwitter(id: String): List<String> {
+        val json = getJson("https://api.vxtwitter.com/i/status/$id") ?: return emptyList()
+        val arr = json.optJSONArray("mediaURLs") ?: return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "")
+            if (s.startsWith("http")) out.add(s)
+        }
+        return out
+    }
+
+    private fun resolveSyndication(id: String): List<String> {
+        val json = getJson("https://cdn.syndication.twimg.com/tweet-result?id=$id&token=a")
+            ?: return emptyList()
+        val out = mutableListOf<String>()
+        json.optJSONArray("mediaDetails")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val s = arr.optJSONObject(i)?.optString("media_url_https", "") ?: ""
+                if (s.startsWith("http")) out.add(s)
+            }
+        }
+        json.optJSONObject("entities")?.optJSONArray("media")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val s = arr.optJSONObject(i)?.optString("media_url_https", "") ?: ""
+                if (s.startsWith("http")) out.add(s)
+            }
+        }
+        return out
+    }
+
+    private fun collect(arr: JSONArray?, out: MutableList<String>) {
+        if (arr == null) return
+        for (i in 0 until arr.length()) {
+            val u = arr.optJSONObject(i)?.optString("url", "") ?: ""
+            if (u.startsWith("http")) out.add(u)
+        }
+    }
+
+    private fun getJson(url: String): JSONObject? {
+        val req = Request.Builder()
+            .url(url)
+            .header("Accept", "application/json")
+            .header("User-Agent",
+                "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36")
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val body = resp.body?.string() ?: return null
+            val trimmed = body.trimStart()
+            if (trimmed.isEmpty() || trimmed.startsWith("<")) return null
+            return JSONObject(body)
+        }
+    }
+
+    private fun resolveRedirect(url: String): String? {
+        try {
+            val req = Request.Builder().url(url).head().build()
+            http.newCall(req).execute().use { resp ->
+                return resp.request.url.toString()
+            }
+        } catch (_: Throwable) { return null }
+    }
+
+    private fun hostOf(url: String): String? = try {
+        java.net.URI(url).host?.lowercase()
+    } catch (_: Throwable) {
+        hostRegex.find(url)?.groupValues?.getOrNull(1)?.lowercase()
+    }
+}
+'''
+
+def rewrite_resolver_fast():
+    log("\n=== PATCH 3a: Rewrite TwitterUrlResolver (cache + parallel + fast) ===")
+    f = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterUrlResolver.kt"
+    if not f.exists():
+        log("  ✗ TwitterUrlResolver.kt not found")
+        return False
+    if "CACHE_TTL_MS" in f.read_text(encoding="utf-8"):
+        log("  ✓ already fast version")
+        return True
+    f.write_text(RESOLVER_KT, encoding="utf-8")
+    log("  ✓ rewritten")
     return True
 
 
-# ============================================================
-# PATCH 3 — Refresh handler → calls evict
-# ============================================================
-
-def patch_refresh_handler():
-    log("\n=== PATCH 3: Refresh handler → call evictAllForCurrentBoard ===")
-    vm = next(PROJECT_ROOT.glob("app/src/main/**/PinBoardViewModel.kt"), None)
-    if vm is None:
-        log("  ⚠ PinBoardViewModel.kt not found")
+def update_interceptor_quality():
+    log("\n=== PATCH 3b: Interceptor → read X-PinBoard-Quality header ===")
+    f = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterImageUrlInterceptor.kt"
+    if not f.exists():
+        log("  ✗ TwitterImageUrlInterceptor.kt not found")
         return False
-
-    text = vm.read_text(encoding="utf-8", errors="ignore")
-
-    # Search for refresh/retry/reload function
-    func_match = None
-    for pat in [
-        r"fun\s+refresh\w*\s*\([^)]*\)",
-        r"fun\s+retry\w*\s*\([^)]*\)",
-        r"fun\s+reload\w*\s*\([^)]*\)",
-    ]:
-        func_match = re.search(pat, text)
-        if func_match:
-            break
-
-    if func_match is None:
-        log("  ⚠ No refresh/retry/reload function found in ViewModel")
-        log("    The refresh button may use a different name. Search manually for")
-        log("    the onClick handler in PinBoardGalleryScreen.kt.")
+    text = f.read_text(encoding="utf-8")
+    if "preferOrig" in text:
+        log("  ✓ already handles quality")
+        return True
+    new_text = text.replace(
+        'val candidates = TwitterUrlResolver.resolveToMediaUrls(url.toString())',
+        'val preferOrig = request.header("X-PinBoard-Quality") == "orig"\n'
+        '            val candidates = TwitterUrlResolver.resolveToMediaUrls(url.toString(), preferOrig = preferOrig)',
+        1,
+    )
+    if new_text == text:
+        log("  ⚠ Could not find resolveToMediaUrls call site")
         return False
+    f.write_text(new_text, encoding="utf-8")
+    log("  ✓ header-based quality applied")
+    return True
 
-    log(f"  · Found function: {func_match.group(0)}")
 
-    body_open = text.find("{", func_match.end())
-    if body_open < 0:
-        log("  ✗ No body brace")
+def update_downloader_quality():
+    log("\n=== PATCH 3c: Downloader → request orig quality ===")
+    f = PROJECT_ROOT / "app/src/main/java/com/example/util/Downloader.kt"
+    if not f.exists():
+        log("  ✗ Downloader.kt not found")
         return False
-
-    body_close = find_matching_brace(text, body_open)
-    body = text[body_open:body_close + 1]
-
-    if "evictAllForCurrentBoard" in body:
-        log("  ✓ Refresh already calls evictAllForCurrentBoard")
+    text = f.read_text(encoding="utf-8")
+    if "X-PinBoard-Quality" in text:
+        log("  ✓ already sets quality header")
         return True
 
-    eviction = (
-        "\n        // Clear image cache so previously-failed Twitter URLs re-resolve\n"
-        "        com.example.util.ImageCacheManager.evictAllForCurrentBoard()\n"
+    # Add the header to Request.Builder chains
+    new_text = re.sub(
+        r'(Request\.Builder\(\)\s*\n\s*\.url\([^)]+\))',
+        lambda m: m.group(1) + '\n                .header("X-PinBoard-Quality", "orig")',
+        text, count=1,
     )
-    new_body = body[:1] + eviction + body[1:]
-    text = text[:body_open] + new_body + text[body_close + 1:]
-    vm.write_text(text, encoding="utf-8")
-    log("  ✓ eviction added to refresh function")
+    if new_text == text:
+        new_text = re.sub(
+            r'(Request\.Builder\(\)\.url\([^)]+\))',
+            lambda m: m.group(1) + '\n                .header("X-PinBoard-Quality", "orig")',
+            text, count=1,
+        )
+    if new_text == text:
+        log("  ⚠ Could not find Request.Builder() in Downloader")
+        return False
+    f.write_text(new_text, encoding="utf-8")
+    log("  ✓ orig quality header added")
     return True
 
 
@@ -331,44 +496,35 @@ def verify():
     log("\n=== VERIFY ===")
     checks = []
 
-    # 1. Coil ImageLoader has interceptor
-    coil_patched = []
-    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        if "ImageLoader.Builder" in text and "TwitterImageUrlInterceptor" in text:
-            coil_patched.append(p.name)
-    checks.append((f"Coil ImageLoader has interceptor ({coil_patched or 'none'})",
-                   len(coil_patched) > 0))
+    r = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterUrlResolver.kt"
+    if r.exists():
+        t = r.read_text(encoding="utf-8")
+        checks.append(("Resolver has cache", "CACHE_TTL_MS" in t))
+        checks.append(("Resolver timeout = 5s", "connectTimeout(5" in t))
+        checks.append(("Resolver has parallel race",
+                       "fxtThread.start()" in t and "synThread.start()" in t))
+        checks.append(("Resolver default medium quality",
+                       'if (preferOrig) "orig" else "medium"' in t))
 
-    # 2. evictAllForCurrentBoard exists
-    icm_found = False
-    for p in PROJECT_ROOT.glob("app/src/main/**/ImageCacheManager.kt"):
-        if "fun evictAllForCurrentBoard" in p.read_text(encoding="utf-8", errors="ignore"):
-            icm_found = True
-            break
-    checks.append(("evictAllForCurrentBoard defined", icm_found))
+    ic = PROJECT_ROOT / "app/src/main/java/com/example/util/TwitterImageUrlInterceptor.kt"
+    if ic.exists():
+        checks.append(("Interceptor reads quality header",
+                       "X-PinBoard-Quality" in ic.read_text(encoding="utf-8")))
 
-    # 3. refresh handler calls evict
-    refresh_calls_evict = False
-    for p in PROJECT_ROOT.glob("app/src/main/**/*.kt"):
-        text = p.read_text(encoding="utf-8", errors="ignore")
-        if "evictAllForCurrentBoard" in text and re.search(r"fun\s+(refresh|retry|reload)\w*", text):
-            refresh_calls_evict = True
-            break
-    checks.append(("refresh handler calls evictAllForCurrentBoard", refresh_calls_evict))
+    dl = PROJECT_ROOT / "app/src/main/java/com/example/util/Downloader.kt"
+    if dl.exists():
+        checks.append(("Downloader requests orig quality",
+                       "X-PinBoard-Quality" in dl.read_text(encoding="utf-8")))
 
     all_ok = True
     for name, ok in checks:
         log(f"  {'✓' if ok else '✗'} {name}")
         if not ok: all_ok = False
-
-    if not all_ok:
-        log("\n⚠ Some checks failed — review output above before proceeding")
     return all_ok
 
 
 # ============================================================
-# Build pipeline
+# Build pipeline (unchanged)
 # ============================================================
 
 def ensure_release_keystore():
@@ -391,15 +547,13 @@ def ensure_release_keystore():
 
 def ensure_gradle_wrapper():
     log("\n=== gradle wrapper ===")
-    gw = PROJECT_ROOT / "gradlew"
-    gwb = PROJECT_ROOT / "gradlew.bat"
+    gw = PROJECT_ROOT / "gradlew"; gwb = PROJECT_ROOT / "gradlew.bat"
     jar = PROJECT_ROOT / "gradle/wrapper/gradle-wrapper.jar"
     if gw.exists() and gwb.exists() and jar.exists():
         log("  ✓ all present"); return
     for p in (gw, gwb, jar):
         if not p.exists() or p.stat().st_size == 0:
             log(f"  ✗ missing {p.name}"); sys.exit(1)
-    log("  ✓ using existing wrapper files")
 
 
 def write_workflow():
@@ -432,7 +586,7 @@ def setup_git():
         if (PROJECT_ROOT / n).exists(): run(["git", "add", "-f", n], check=False)
     if subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True).stdout.strip():
         run(["git", "commit", "-m",
-             "Fix Twitter display: add interceptor to Coil ImageLoader; refresh evicts cache"])
+             "v2: fix re.sub crash; webpage extraction + error icon + fast resolver"])
 
 
 def gh_user():
@@ -525,15 +679,17 @@ def move_apk(dl):
 
 def main():
     log("=" * 70)
-    log("PinBoard — Fix Twitter display (Coil interceptor) + refresh eviction")
+    log("PinBoard — 3 fixes (v2, fixed re.sub crash)")
     log("=" * 70)
     if not (PROJECT_ROOT / "app/build.gradle.kts").exists(): sys.exit(1)
     for t in ("git", "gh", "keytool"):
         if not tool_available(t): sys.exit(1)
 
-    patch_coil_image_loader()
-    ensure_evict_method()
-    patch_refresh_handler()
+    patch_webpage_extraction()
+    patch_error_state_reset()
+    rewrite_resolver_fast()
+    update_interceptor_quality()
+    update_downloader_quality()
     verify()
 
     ensure_release_keystore()

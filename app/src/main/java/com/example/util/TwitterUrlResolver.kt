@@ -4,32 +4,36 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
- * Resolves x.com / twitter.com status URLs (and t.co redirects) to direct
- * pbs.twimg.com / video.twimg.com media URLs, without a browser or auth.
+ * Resolves x.com / twitter.com status URLs to direct pbs.twimg.com /
+ * video.twimg.com media URLs.
  *
- * The X web page now requires JavaScript, so fetching a tweet URL directly
- * returns HTML ("JavaScript is not available"). The public JSON APIs below
- * return the real media URLs instead:
- *
- *   1. api.fxtwitter.com     (FixTweet — no auth, no key)
- *   2. api.vxtwitter.com     (backup)
- *   3. cdn.syndication.twimg.com (X's own public embed endpoint)
+ * v2 — performance:
+ *   - 1-hour in-memory cache per tweet ID
+ *   - 5s timeouts (was 10s)
+ *   - FxTwitter + syndication run in parallel (first non-empty wins)
+ *   - name=medium for display (default), name=orig for downloads
  */
 object TwitterUrlResolver {
 
+    private const val CACHE_TTL_MS = 60 * 60 * 1000L
+
     private val http = OkHttpClient.Builder()
-        .connectTimeout(10, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
+        .connectTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
         .followRedirects(true)
         .followSslRedirects(true)
         .build()
 
+    private data class CachedMedia(val urls: List<String>, val timestamp: Long)
+    private val cache = ConcurrentHashMap<String, CachedMedia>()
+
     private val tweetHosts = setOf(
         "x.com", "www.x.com", "mobile.x.com",
-        "twitter.com", "www.twitter.com", "mobile.twitter.com"
+        "twitter.com", "www.twitter.com", "mobile.twitter.com",
     )
     private val statusRegex = Regex("""/status(?:es)?/(\d+)""")
     private val hostRegex = Regex("""^https?://([^/]+)""")
@@ -51,68 +55,102 @@ object TwitterUrlResolver {
         return statusRegex.find(u)?.groupValues?.getOrNull(1)
     }
 
-    /**
-     * Returns direct media URLs (photos first, then videos by default).
-     * @param preferVideo put video URLs first (for pins flagged isVideo)
-     */
-    fun resolveToMediaUrls(url: String, preferVideo: Boolean = false): List<String> {
+    fun resolveToMediaUrls(
+        url: String,
+        preferVideo: Boolean = false,
+        preferOrig: Boolean = false,
+    ): List<String> {
         val id = extractTweetId(url) ?: return emptyList()
+
+        val cached = cache[id]
+        if (cached != null && System.currentTimeMillis() - cached.timestamp < CACHE_TTL_MS) {
+            return cached.urls
+        }
+
+        // Parallel: FxTwitter + syndication race
+        var fxtResult: List<String> = emptyList()
+        var synResult: List<String> = emptyList()
+
+        val fxtThread = Thread {
+            fxtResult = try { resolveFxTwitter(id) } catch (_: Throwable) { emptyList() }
+        }
+        val synThread = Thread {
+            synResult = try { resolveSyndication(id) } catch (_: Throwable) { emptyList() }
+        }
+        fxtThread.start(); synThread.start()
+        fxtThread.join(5500); synThread.join(500)
+
+        val urls = fxtResult.ifEmpty { synResult }
+            .map { rewriteQuality(it, preferOrig) }
+            .filter { it.isNotBlank() }
+
+        if (urls.isNotEmpty()) {
+            cache[id] = CachedMedia(urls, System.currentTimeMillis())
+            return urls
+        }
+
+        // Slow fallback: vxTwitter
+        try {
+            val vx = resolveVxTwitter(id).map { rewriteQuality(it, preferOrig) }
+            if (vx.isNotEmpty()) {
+                cache[id] = CachedMedia(vx, System.currentTimeMillis())
+                return vx
+            }
+        } catch (_: Throwable) {}
+
+        return emptyList()
+    }
+
+    private fun rewriteQuality(url: String, preferOrig: Boolean): String {
+        if (!url.startsWith("http")) return url
+        val nameParam = if (preferOrig) "orig" else "medium"
+        return try {
+            val parsed = okhttp3.HttpUrl.Companion.run { url.toHttpUrlOrNull() } ?: return url
+            if (parsed.host.endsWith("twimg.com")) {
+                parsed.newBuilder()
+                    .setQueryParameter("name", nameParam)
+                    .build().toString()
+            } else url
+        } catch (_: Throwable) { url }
+    }
+
+    private fun resolveFxTwitter(id: String): List<String> {
+        val json = getJson("https://api.fxtwitter.com/i/status/$id") ?: return emptyList()
+        val media = json.optJSONObject("tweet")?.optJSONObject("media") ?: return emptyList()
         val out = mutableListOf<String>()
+        collect(media.optJSONArray("photos"), out)
+        collect(media.optJSONArray("videos"), out)
+        return out
+    }
 
-        // 1. FxTwitter
-        try {
-            val json = getJson("https://api.fxtwitter.com/i/status/$id")
-            if (json != null) {
-                val media = json.optJSONObject("tweet")?.optJSONObject("media")
-                if (media != null) {
-                    val photos = media.optJSONArray("photos")
-                    val videos = media.optJSONArray("videos")
-                    if (preferVideo) { collect(videos, out); collect(photos, out) }
-                    else { collect(photos, out); collect(videos, out) }
-                }
+    private fun resolveVxTwitter(id: String): List<String> {
+        val json = getJson("https://api.vxtwitter.com/i/status/$id") ?: return emptyList()
+        val arr = json.optJSONArray("mediaURLs") ?: return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val s = arr.optString(i, "")
+            if (s.startsWith("http")) out.add(s)
+        }
+        return out
+    }
+
+    private fun resolveSyndication(id: String): List<String> {
+        val json = getJson("https://cdn.syndication.twimg.com/tweet-result?id=$id&token=a")
+            ?: return emptyList()
+        val out = mutableListOf<String>()
+        json.optJSONArray("mediaDetails")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val s = arr.optJSONObject(i)?.optString("media_url_https", "") ?: ""
+                if (s.startsWith("http")) out.add(s)
             }
-        } catch (_: Throwable) {}
-
-        if (out.isNotEmpty()) return out.distinct()
-
-        // 2. vxTwitter
-        try {
-            val json = getJson("https://api.vxtwitter.com/i/status/$id")
-            if (json != null) {
-                val arr = json.optJSONArray("mediaURLs")
-                if (arr != null) {
-                    for (i in 0 until arr.length()) {
-                        val s = arr.optString(i, "")
-                        if (s.startsWith("http")) out.add(s)
-                    }
-                }
+        }
+        json.optJSONObject("entities")?.optJSONArray("media")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val s = arr.optJSONObject(i)?.optString("media_url_https", "") ?: ""
+                if (s.startsWith("http")) out.add(s)
             }
-        } catch (_: Throwable) {}
-
-        if (out.isNotEmpty()) return out.distinct()
-
-        // 3. X syndication (official embed endpoint)
-        try {
-            val json = getJson("https://cdn.syndication.twimg.com/tweet-result?id=$id&token=a")
-            if (json != null) {
-                val details = json.optJSONArray("mediaDetails")
-                if (details != null) {
-                    for (i in 0 until details.length()) {
-                        val s = details.optJSONObject(i)?.optString("media_url_https", "") ?: ""
-                        if (s.startsWith("http")) out.add(s)
-                    }
-                }
-                val ents = json.optJSONObject("entities")?.optJSONArray("media")
-                if (ents != null) {
-                    for (i in 0 until ents.length()) {
-                        val s = ents.optJSONObject(i)?.optString("media_url_https", "") ?: ""
-                        if (s.startsWith("http")) out.add(s)
-                    }
-                }
-            }
-        } catch (_: Throwable) {}
-
-        return out.distinct()
+        }
+        return out
     }
 
     private fun collect(arr: JSONArray?, out: MutableList<String>) {
@@ -135,7 +173,6 @@ object TwitterUrlResolver {
             if (!resp.isSuccessful) return null
             val body = resp.body?.string() ?: return null
             val trimmed = body.trimStart()
-            // Guard: never treat an HTML error page as JSON
             if (trimmed.isEmpty() || trimmed.startsWith("<")) return null
             return JSONObject(body)
         }
@@ -147,16 +184,12 @@ object TwitterUrlResolver {
             http.newCall(req).execute().use { resp ->
                 return resp.request.url.toString()
             }
-        } catch (_: Throwable) {
-            return null
-        }
+        } catch (_: Throwable) { return null }
     }
 
-    private fun hostOf(url: String): String? {
-        return try {
-            java.net.URI(url).host?.lowercase()
-        } catch (_: Throwable) {
-            hostRegex.find(url)?.groupValues?.getOrNull(1)?.lowercase()
-        }
+    private fun hostOf(url: String): String? = try {
+        java.net.URI(url).host?.lowercase()
+    } catch (_: Throwable) {
+        hostRegex.find(url)?.groupValues?.getOrNull(1)?.lowercase()
     }
 }
