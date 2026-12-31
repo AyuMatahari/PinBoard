@@ -140,7 +140,10 @@ fun PinCard(
                     modifier = Modifier
                         .matchParentSize()
                         .clip(cardShape)
-                )
+                ,
+        onError = { cardImageFailed = true },
+        onSuccess = { cardImageFailed = false }
+    )
             } else {
                 // Video without extractable thumbnail — placeholder
                 Box(
@@ -254,7 +257,7 @@ fun PinCard(
                 }
             }
 
-            if (pin.isBrokenOrUnreachable) {
+            if (cardImageFailed) {
                 Surface(
                     color = Color.Black.copy(alpha = 0.7f),
                     shape = RoundedCornerShape(6.dp),

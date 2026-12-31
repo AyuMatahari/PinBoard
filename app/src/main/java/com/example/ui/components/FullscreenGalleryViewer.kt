@@ -143,6 +143,7 @@ fun FullscreenGalleryViewer(
         initialPage = virtualStartIndex,
         pageCount = { virtualPageCount }
     )
+    val imageLoadFailed = remember { mutableStateMapOf<String, Boolean>() }
 
     var showControls by remember { mutableStateOf(false) }
     var playingVideoPinId by remember { mutableStateOf<String?>(null) }
@@ -329,7 +330,9 @@ fun FullscreenGalleryViewer(
                             scaleY = scale
                             translationX = offsetX
                             translationY = offsetY
-                        }
+                        },
+                    onError = { imageLoadFailed[pin.id] = true },
+                    onSuccess = { imageLoadFailed[pin.id] = false }
                 )
                 } else if (pin.isVideo) {
                     androidx.compose.foundation.layout.Box(
@@ -640,7 +643,7 @@ fun FullscreenGalleryViewer(
                     if (currentPin.displayDomain.isNotBlank()) {
                         MetadataPill(text = currentPin.displayDomain)
                     }
-                    if (currentPin.isBrokenOrUnreachable) {
+                    if (imageLoadFailed[currentPin.id] == true) {
                         MetadataPill(text = "⚠ Unreachable link", isWarning = true)
                     }
                     if (pinIsFavorite) {
